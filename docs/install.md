@@ -1,6 +1,6 @@
 # Install Limux
 
-Download packages from the [latest release](https://github.com/am-will/limux/releases/latest). Each release has a `SHA256SUMS` file.
+Download packages from the [latest release](https://github.com/am-will/limux/releases/latest).
 
 ## Requirements
 
@@ -119,4 +119,4 @@ For an AppImage, pass its absolute path instead. Native packages include the sam
 
 ### Running without the sandbox
 
-If `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` is set in the environment, browser isolation is off. Limux never sets it for you, and `limux surface-health` reports `sandboxed: false` while it is in use.
+If `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` is set in the environment, browser isolation is off. Limux never sets it for you, and `limux --json surface-health` reports `"sandboxed": false` while it is in use.

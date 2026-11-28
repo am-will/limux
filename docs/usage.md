@@ -39,9 +39,9 @@ If the process ends while you are not looking (another workspace, a background t
 
 Right-click a workspace and select **Set Autostart…** to run a command whenever Limux creates a terminal in that workspace. Limux saves the command with the workspace and runs it inside the terminal, so interactive commands such as `ssh user@server` work without changes to `.bashrc`. To turn it off, open **Edit Autostart…** and save an empty command.
 
-Limux writes the command to a private, self-deleting `/bin/sh` script and asks the interactive shell to source it. Changes such as `cd` and `export` stay in that shell.
+Limux writes the command to a private, self-deleting script matching your shell (`.sh`, `.fish`, or `.nu`) and asks the interactive shell to source it. Changes such as `cd` and `export` stay in that shell.
 
-Autostart runs only when both `command` and `initial-command` in Ghostty's final configuration launch a recognized POSIX-compatible shell with no arguments other than interactive or login flags. Other programs, such as `command = direct:/usr/bin/vim`, and non-interactive wrappers, such as `command = direct:/bin/bash -lc "exec /usr/bin/vim"`, skip autostart. Limux does not send keystrokes to a program you launched.
+Autostart runs only when both `command` and `initial-command` in Ghostty's final configuration launch a supported interactive shell (POSIX shells `sh`, `bash`, `dash`, `zsh`, `ksh`, `mksh`; `fish`, including `-P`/`--private`; or `nu`) with no arguments other than interactive or login flags. Other programs, such as `command = direct:/usr/bin/vim`, and non-interactive wrappers, such as `command = direct:/bin/bash -lc "exec /usr/bin/vim"`, skip autostart. Limux does not send keystrokes to a program you launched.
 
 ## Pasting images
 

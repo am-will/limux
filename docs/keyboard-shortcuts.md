@@ -10,7 +10,7 @@ Change shortcuts in **Settings > Keybindings**, or in `~/.config/limux/shortcuts
 |---|---|
 | `Ctrl+Alt+Shift+N` | New workspace (uses the configured folder prompt) |
 | `Ctrl+Alt+Shift+W` | Close workspace |
-| `Ctrl+Alt+1-9` | Switch to workspace by number |
+| `Ctrl+Alt+1-9` | Switch to workspace 1-8, or last workspace (9) |
 | `Ctrl+Alt+PageDown/Up` | Next or previous workspace |
 | `Ctrl+Alt+O` | Most recent workspace, back to the pane you left |
 | `Ctrl+Alt+U` | Next unread terminal, across workspaces and collapsed groups |

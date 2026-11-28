@@ -109,7 +109,7 @@ Most defaults use `Ctrl+Alt`, so plain `Ctrl` editing keys still reach the progr
 |---|---|
 | `Ctrl+Alt+U` | Next unread terminal |
 | `Ctrl+Alt+O` | Most recent workspace |
-| `Ctrl+Alt+1-9` | Workspace by number |
+| `Ctrl+Alt+1-9` | Workspace 1-8, or last (9) |
 | `Ctrl+Alt+Shift+N` | New workspace |
 | `Ctrl+Alt+D` / `Ctrl+Alt+Shift+D` | Split right / split down |
 | `Ctrl+Alt+Arrow` | Focus pane in direction |

@@ -63,7 +63,7 @@ limux new-pane --surface "$LIMUX_SURFACE_ID" --pane "$LIMUX_PANE_ID" \
   --direction down --command "codex"
 
 # Find the other panes
-limux identify --json
+limux --json identify
 limux list-panels --workspace "$LIMUX_WORKSPACE_ID"
 
 # Type, press a key, read the screen
