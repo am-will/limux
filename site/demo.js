@@ -381,12 +381,14 @@
   }
   function typeKey(event) {
     const tab = focusedTab();
+    const hasMod = event.ctrlKey || event.altKey || event.metaKey;
     if (tab.exit !== null) {
-      if (event.key === "Enter") restart(tab);
+      if (!hasMod && event.key === "Enter") restart(tab);
       else return false;
       return true;
     }
     if (tab.mode === "ask") {
+      if (hasMod) return false;
       const key = event.key.toLowerCase();
       if (key !== "y" && key !== "n") return false;
       tab.lines[tab.lines.length - 1] += " " + esc(key);
@@ -394,26 +396,26 @@
       tab.mode = "shell";
       return true;
     }
-    if (event.key === "c" && event.ctrlKey && tab.mode === "busy") {
+    if (event.key === "c" && event.ctrlKey && !event.altKey && !event.metaKey && tab.mode === "busy") {
       print(tab, "^C", "");
       tab.mode = "shell";
       tab.busy = false;
       return true;
     }
     if (tab.mode !== "shell") return false;
-    if (event.key === "Enter") {
+    if (!hasMod && event.key === "Enter") {
       const line = tab.input;
       tab.input = "";
       run(tab, line);
       return true;
     }
-    if (event.key === "Backspace") {
+    if (!hasMod && event.key === "Backspace") {
       tab.input = tab.input.slice(0, -1);
       return true;
     }
-    if (event.ctrlKey || event.altKey || event.metaKey) {
-      if (event.ctrlKey && !event.altKey && event.key === "u") tab.input = "";
-      else if (event.ctrlKey && !event.altKey && event.key === "c") { print(tab, prompt(activeWs()) + esc(tab.input) + "^C"); tab.input = ""; }
+    if (hasMod) {
+      if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "u") tab.input = "";
+      else if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "c") { print(tab, prompt(activeWs()) + esc(tab.input) + "^C"); tab.input = ""; }
       else return false;
       return true;
     }
@@ -455,7 +457,13 @@
     if (!event.ctrlKey || event.metaKey) return null;
     const code = event.code;
     if (event.altKey && !event.shiftKey) {
-      if (/^Digit[1-9]$/.test(code)) return () => { const ws = state.workspaces[Number(code.slice(5)) - 1]; if (ws) select(ws); };
+      if (/^Digit[1-9]$/.test(code)) {
+        return () => {
+          const n = Number(code.slice(5));
+          const ws = n === 9 ? state.workspaces[state.workspaces.length - 1] : state.workspaces[n - 1];
+          if (ws) select(ws);
+        };
+      }
       const arrow = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" }[code];
       if (arrow) return () => focusDirection(arrow);
       if (code === "PageDown" || code === "PageUp") {
@@ -634,6 +642,8 @@
   function start() {
     timers.forEach(clearTimeout);
     timers = [];
+    clearTimeout(toastTimer);
+    toastTimer = 0;
     seq = 0;
     state = initialState();
     if (root.clientWidth < 560) activeWs().zoom = activeWs().focus;

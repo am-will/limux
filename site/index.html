@@ -186,7 +186,7 @@ limux hooks snapshot --dry-run</code></pre></div>
       <div class="key-cols" id="key-cols">
         <table><caption>Workspaces</caption><tbody>
           <tr><th scope="row">New workspace</th><td><kbd>Ctrl+Alt+Shift+N</kbd></td></tr>
-          <tr><th scope="row">Switch to workspace 1 to 9</th><td><kbd>Ctrl+Alt+1-9</kbd></td></tr>
+          <tr><th scope="row">Switch to workspace 1 to 8, or last (9)</th><td><kbd>Ctrl+Alt+1-9</kbd></td></tr>
           <tr><th scope="row">Next or previous workspace</th><td><kbd>Ctrl+Alt+PageDown/Up</kbd></td></tr>
           <tr><th scope="row">Most recent workspace</th><td><kbd>Ctrl+Alt+O</kbd></td></tr>
           <tr class="is-unread"><th scope="row">Next unread terminal</th><td><kbd>Ctrl+Alt+U</kbd></td></tr>
@@ -227,7 +227,7 @@ limux hooks snapshot --dry-run</code></pre></div>
       <div>
         <h2 id="install-h">Install</h2>
         <p>Release packages need glibc 2.39 or newer: Ubuntu 24.04, Debian 13, Fedora 40, Arch, or a newer release of any of them.</p>
-        <p class="fine">Version <span data-version>0.1.36</span>. <a href="https://github.com/am-will/limux/releases/latest">All downloads and checksums</a></p>
+        <p class="fine">Version <span data-version>0.1.37</span>. <a href="https://github.com/am-will/limux/releases/latest">All downloads</a></p>
       </div>
       <div class="installer">
         <div class="distros" role="tablist" aria-label="Package">
@@ -238,16 +238,16 @@ limux hooks snapshot --dry-run</code></pre></div>
           <button role="tab" id="d-tar" aria-controls="p-tar" aria-selected="false" tabindex="-1">Tarball</button>
           <button role="tab" id="d-src" aria-controls="p-src" aria-selected="false" tabindex="-1">Source</button>
         </div>
-        <div role="tabpanel" id="p-deb" aria-labelledby="d-deb"><div class="cmd"><pre><code>curl -fLO https://github.com/am-will/limux/releases/download/v<span data-version>0.1.36</span>/limux_<span data-version>0.1.36</span>_amd64.deb
-sudo apt install ./limux_<span data-version>0.1.36</span>_amd64.deb</code></pre></div><p class="fine">Remove it with <code>sudo apt remove limux</code>.</p></div>
-        <div role="tabpanel" id="p-rpm" aria-labelledby="d-rpm" hidden><div class="cmd"><pre><code>sudo dnf install https://github.com/am-will/limux/releases/download/v<span data-version>0.1.36</span>/limux-<span data-version>0.1.36</span>-1.x86_64.rpm</code></pre></div><p class="fine">Remove it with <code>sudo dnf remove limux</code>.</p></div>
+        <div role="tabpanel" id="p-deb" aria-labelledby="d-deb"><div class="cmd"><pre><code>curl -fLO https://github.com/am-will/limux/releases/download/v<span data-version>0.1.37</span>/limux_<span data-version>0.1.37</span>_amd64.deb
+sudo apt install ./limux_<span data-version>0.1.37</span>_amd64.deb</code></pre></div><p class="fine">Remove it with <code>sudo apt remove limux</code>.</p></div>
+        <div role="tabpanel" id="p-rpm" aria-labelledby="d-rpm" hidden><div class="cmd"><pre><code>sudo dnf install https://github.com/am-will/limux/releases/download/v<span data-version>0.1.37</span>/limux-<span data-version>0.1.37</span>-1.x86_64.rpm</code></pre></div><p class="fine">Remove it with <code>sudo dnf remove limux</code>.</p></div>
         <div role="tabpanel" id="p-aur" aria-labelledby="d-aur" hidden><div class="cmd"><pre><code>yay -S limux-bin</code></pre></div><p class="fine">Any AUR helper works.</p></div>
-        <div role="tabpanel" id="p-app" aria-labelledby="d-app" hidden><div class="cmd"><pre><code>curl -fLO https://github.com/am-will/limux/releases/download/v<span data-version>0.1.36</span>/Limux-<span data-version>0.1.36</span>-x86_64.AppImage
-chmod +x Limux-<span data-version>0.1.36</span>-x86_64.AppImage
-./Limux-<span data-version>0.1.36</span>-x86_64.AppImage</code></pre></div><p class="fine">Uses the GTK4, libadwaita, <code>bubblewrap</code> and <code>xdg-dbus-proxy</code> from your system.</p></div>
-        <div role="tabpanel" id="p-tar" aria-labelledby="d-tar" hidden><div class="cmd"><pre><code>curl -fLO https://github.com/am-will/limux/releases/download/v<span data-version>0.1.36</span>/limux-<span data-version>0.1.36</span>-linux-x86_64.tar.gz
-tar xzf limux-<span data-version>0.1.36</span>-linux-x86_64.tar.gz
-cd limux-<span data-version>0.1.36</span>-linux-x86_64
+        <div role="tabpanel" id="p-app" aria-labelledby="d-app" hidden><div class="cmd"><pre><code>curl -fLO https://github.com/am-will/limux/releases/download/v<span data-version>0.1.37</span>/Limux-<span data-version>0.1.37</span>-x86_64.AppImage
+chmod +x Limux-<span data-version>0.1.37</span>-x86_64.AppImage
+./Limux-<span data-version>0.1.37</span>-x86_64.AppImage</code></pre></div><p class="fine">Uses the GTK4, libadwaita, <code>bubblewrap</code> and <code>xdg-dbus-proxy</code> from your system.</p></div>
+        <div role="tabpanel" id="p-tar" aria-labelledby="d-tar" hidden><div class="cmd"><pre><code>curl -fLO https://github.com/am-will/limux/releases/download/v<span data-version>0.1.37</span>/limux-<span data-version>0.1.37</span>-linux-x86_64.tar.gz
+tar xzf limux-<span data-version>0.1.37</span>-linux-x86_64.tar.gz
+cd limux-<span data-version>0.1.37</span>-linux-x86_64
 ./install.sh --prefix="$HOME/.local"</code></pre></div><p class="fine">Or <code>sudo ./install.sh</code> for a system install. Add <code>--uninstall</code> to remove it.</p></div>
         <div role="tabpanel" id="p-src" aria-labelledby="d-src" hidden><div class="cmd"><pre><code>git clone --recurse-submodules https://github.com/am-will/limux
 cd limux

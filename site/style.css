@@ -233,7 +233,7 @@ footer a:hover { color: var(--ink); }
 .d-ic:hover { background: rgb(var(--w-fg) / 0.08); color: rgb(var(--w-fg) / 0.85); }
 .d-ic svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .d-pills { display: flex; gap: 2px; min-width: 0; overflow: hidden; margin: 0 6px; }
-.d-pill { appearance: none; border: 0; background: none; font: 500 12px inherit; font-family: inherit; color: rgb(var(--w-fg) / 0.5); padding: 3px 10px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
+.d-pill { appearance: none; border: 0; background: none; font-family: inherit; font-size: 12px; font-weight: 500; color: rgb(var(--w-fg) / 0.5); padding: 3px 10px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
 .d-pill:hover { background: rgb(var(--w-fg) / 0.06); }
 .d-pill.on { background: rgb(var(--w-fg) / 0.1); color: rgb(var(--w-fg)); font-weight: 600; }
 .d-pill.unread { color: rgb(var(--w-fg)); font-weight: 600; }
