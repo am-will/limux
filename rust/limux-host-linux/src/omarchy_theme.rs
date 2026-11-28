@@ -103,6 +103,8 @@ pub struct OmarchyPalette {
     pub bright_foreground: Option<Rgb>,
     pub muted: Option<Rgb>,
     pub selection: Option<Rgb>,
+    pub selection_background: Option<Rgb>,
+    pub selection_foreground: Option<Rgb>,
     pub accent: Rgb,
     pub accent_fg: Rgb,
     pub unread: Rgb,
@@ -112,6 +114,20 @@ pub struct OmarchyPalette {
 #[cfg(test)]
 fn omarchy_colors_path_in(state_dir: Option<&Path>, config_dir: Option<&Path>) -> Option<PathBuf> {
     omarchy_theme_file_in(state_dir, config_dir, "colors.toml")
+}
+
+fn active_omarchy_theme_dir_in(
+    state_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    const REL: &str = "omarchy/current/theme";
+    for base in [state_dir, config_dir].into_iter().flatten() {
+        let dir = base.join(REL);
+        if dir.join("colors.toml").is_file() {
+            return Some(dir);
+        }
+    }
+    None
 }
 
 fn omarchy_theme_file_in(
@@ -230,11 +246,13 @@ fn load_active_palette_in(
     state_dir: Option<&Path>,
     config_dir: Option<&Path>,
 ) -> Option<OmarchyPalette> {
-    let path = omarchy_theme_file_in(state_dir, config_dir, "colors.toml")?;
-    let contents = fs::read_to_string(&path).ok()?;
-    let light_mode_marker = path
-        .parent()
-        .is_some_and(|dir| dir.join("light.mode").is_file());
+    let dir = active_omarchy_theme_dir_in(state_dir, config_dir)?;
+    load_palette_from_theme_dir(&dir)
+}
+
+fn load_palette_from_theme_dir(dir: &Path) -> Option<OmarchyPalette> {
+    let contents = fs::read_to_string(dir.join("colors.toml")).ok()?;
+    let light_mode_marker = dir.join("light.mode").is_file();
     parse_colors_toml_with_light_marker(&contents, light_mode_marker)
 }
 
@@ -251,6 +269,15 @@ fn load_ghostty_theme_overlay_in(
     state_dir: Option<&Path>,
     config_dir: Option<&Path>,
 ) -> Option<String> {
+    if let Some(dir) = active_omarchy_theme_dir_in(state_dir, config_dir) {
+        if let Ok(contents) = fs::read_to_string(dir.join("ghostty.conf")) {
+            if let Some(sanitized) = sanitize_ghostty_theme_conf(&contents) {
+                return Some(sanitized);
+            }
+        }
+        let palette = load_palette_from_theme_dir(&dir)?;
+        return Some(build_ghostty_theme_from_palette(&palette));
+    }
     if let Some(path) = omarchy_theme_file_in(state_dir, config_dir, "ghostty.conf") {
         if let Ok(contents) = fs::read_to_string(&path) {
             if let Some(sanitized) = sanitize_ghostty_theme_conf(&contents) {
@@ -258,8 +285,24 @@ fn load_ghostty_theme_overlay_in(
             }
         }
     }
-    let palette = load_active_palette_in(state_dir, config_dir)?;
-    Some(build_ghostty_theme_from_palette(&palette))
+    None
+}
+
+fn strip_matching_double_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed)
+}
+
+fn parse_ghostty_hex(raw: &str) -> Option<Rgb> {
+    let unquoted = strip_matching_double_quotes(raw).trim();
+    if unquoted.starts_with('#') {
+        Rgb::parse_hex(unquoted)
+    } else {
+        Rgb::parse_hex(&format!("#{unquoted}"))
+    }
 }
 
 fn sanitize_ghostty_theme_conf(contents: &str) -> Option<String> {
@@ -281,14 +324,15 @@ fn sanitize_ghostty_theme_conf(contents: &str) -> Option<String> {
             | "cursor-text"
             | "selection-background"
             | "selection-foreground" => {
-                if let Some(rgb) = Rgb::parse_hex(val) {
+                if let Some(rgb) = parse_ghostty_hex(val) {
                     lines.push(format!("{key} = {}", rgb.to_hex()));
                 }
             }
             "palette" => {
-                if let Some((idx_raw, color_raw)) = val.split_once('=') {
+                let unquoted = strip_matching_double_quotes(val);
+                if let Some((idx_raw, color_raw)) = unquoted.split_once('=') {
                     if let (Ok(idx), Some(rgb)) =
-                        (idx_raw.trim().parse::<u8>(), Rgb::parse_hex(color_raw))
+                        (idx_raw.trim().parse::<u8>(), parse_ghostty_hex(color_raw))
                     {
                         lines.push(format!("palette = {idx}={}", rgb.to_hex()));
                     }
@@ -303,15 +347,23 @@ fn sanitize_ghostty_theme_conf(contents: &str) -> Option<String> {
 fn build_ghostty_theme_from_palette(palette: &OmarchyPalette) -> String {
     let cursor = palette.bright_foreground.unwrap_or(palette.foreground);
     let selection_bg = palette
-        .selection
+        .selection_background
+        .or(palette.selection)
         .unwrap_or_else(|| palette.background.mix(palette.foreground, 0.16));
+    let selection_fg = palette.selection_foreground.unwrap_or_else(|| {
+        if selection_bg.is_dark() == palette.is_dark {
+            cursor
+        } else {
+            selection_bg.contrast_fg()
+        }
+    });
     format!(
         "background = {}\nforeground = {}\ncursor-color = {}\nselection-background = {}\nselection-foreground = {}\n",
         palette.background.to_hex(),
         palette.foreground.to_hex(),
         cursor.to_hex(),
         selection_bg.to_hex(),
-        cursor.to_hex(),
+        selection_fg.to_hex(),
     )
 }
 
@@ -410,8 +462,8 @@ fn parse_colors_toml_with_light_marker(
         _ if light_mode_marker => false,
         _ => background.is_dark(),
     };
-    let selection = selection.or(selection_background);
     let accent = accent
+        .or(selection_background)
         .or(selection)
         .or(blue)
         .or(color4)
@@ -431,6 +483,8 @@ fn parse_colors_toml_with_light_marker(
         bright_foreground: bright_foreground.or(bright_fg),
         muted,
         selection,
+        selection_background,
+        selection_foreground,
         accent,
         accent_fg,
         unread,
@@ -496,6 +550,7 @@ pub fn build_omarchy_css(
         .selection
         .filter(|&c| c != chrome_bg && c != bg)
         .map(|c| chrome_bg.mix(c, 0.72))
+        .filter(|mixed| mixed.is_dark() == p.is_dark)
         .unwrap_or_else(|| chrome_bg.mix(fg, 0.085));
     let border_subtle = p
         .muted
@@ -1384,6 +1439,8 @@ red = '#d20f39'
             bright_foreground: None,
             muted: None,
             selection: None,
+            selection_background: None,
+            selection_foreground: None,
             accent: Rgb::new(227, 112, 87),
             accent_fg: Rgb::new(255, 255, 255),
             unread: Rgb::new(255, 190, 113),
@@ -1403,6 +1460,8 @@ red = '#d20f39'
             bright_foreground: None,
             muted: None,
             selection: None,
+            selection_background: None,
+            selection_foreground: None,
             accent: Rgb::new(30, 102, 245),
             accent_fg: Rgb::new(255, 255, 255),
             unread: Rgb::new(223, 142, 29),
@@ -1531,6 +1590,98 @@ background = not-a-color
         assert!(fallback.contains("foreground = #a9b1d6\n"));
         assert!(fallback.contains("cursor-color = #c0caf5\n"));
         assert!(fallback.contains("selection-background = #292e42\n"));
+    }
+
+    #[test]
+    fn sanitize_ghostty_theme_conf_accepts_quoted_and_hashless_hex() {
+        let raw = r##"
+background = "#1a1b26"
+foreground = a9b1d6
+cursor-color = "c0caf5"
+selection-background = #292e42
+selection-foreground = "#c0caf5"
+palette = "0=#1a1b26"
+palette = 1=f7768e
+palette = "2=9ece6a"
+"##;
+        let sanitized = sanitize_ghostty_theme_conf(raw).expect("sanitized");
+        assert!(sanitized.contains("background = #1a1b26\n"));
+        assert!(sanitized.contains("foreground = #a9b1d6\n"));
+        assert!(sanitized.contains("cursor-color = #c0caf5\n"));
+        assert!(sanitized.contains("selection-background = #292e42\n"));
+        assert!(sanitized.contains("selection-foreground = #c0caf5\n"));
+        assert!(sanitized.contains("palette = 0=#1a1b26\n"));
+        assert!(sanitized.contains("palette = 1=#f7768e\n"));
+        assert!(sanitized.contains("palette = 2=#9ece6a\n"));
+    }
+
+    #[test]
+    fn ghostty_overlay_reads_from_same_active_theme_dir_as_colors_toml() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let config_dir = temp.path().join("config");
+        let state_theme = state_dir.join("omarchy/current/theme");
+        let config_theme = config_dir.join("omarchy/current/theme");
+        std::fs::create_dir_all(&state_theme).unwrap();
+        std::fs::create_dir_all(&config_theme).unwrap();
+
+        // Active state_dir theme has colors.toml without ghostty.conf, while a
+        // stale ghostty.conf lingers in config_dir.
+        std::fs::write(state_theme.join("colors.toml"), SAMPLE_QUATTRO_COLORS_TOML).unwrap();
+        std::fs::write(
+            config_theme.join("ghostty.conf"),
+            "background = #ffffff\nforeground = #000000\n",
+        )
+        .unwrap();
+
+        let overlay =
+            load_ghostty_theme_overlay_in(Some(&state_dir), Some(&config_dir)).expect("overlay");
+        assert!(overlay.contains("background = #1a1b26\n"));
+        assert!(!overlay.contains("#ffffff"));
+    }
+
+    #[test]
+    fn inverted_selection_background_keeps_ui_rows_dark_and_terminal_selection_readable() {
+        let toml = r##"
+mode = "dark"
+background = "#1a1b26"
+foreground = "#c0caf5"
+selection_background = "#ffffff"
+selection_foreground = "#1a1b26"
+"##;
+        let palette = parse_colors_toml(toml).expect("palette");
+        assert_eq!(palette.selection, None);
+        assert_eq!(
+            palette.selection_background,
+            Some(Rgb::new(0xff, 0xff, 0xff))
+        );
+        assert_eq!(
+            palette.selection_foreground,
+            Some(Rgb::new(0x1a, 0x1b, 0x26))
+        );
+
+        let css = build_omarchy_css(Some(&palette), None);
+        // Active tab / selected row background must stay dark (tonal mix), not
+        // blend 72% white behind light foreground text.
+        assert!(!css.contains("background: #b"));
+        assert!(!css.contains("background: #c"));
+
+        let ghostty = super::build_ghostty_theme_from_palette(&palette);
+        assert!(ghostty.contains("selection-background = #ffffff\n"));
+        assert!(ghostty.contains("selection-foreground = #1a1b26\n"));
+
+        // Without explicit selection_foreground, bright selection_background on a
+        // dark theme falls back to high-contrast dark foreground.
+        let toml_no_sel_fg = r##"
+mode = "dark"
+background = "#1a1b26"
+foreground = "#c0caf5"
+selection_background = "#cdd6f4"
+"##;
+        let palette_no_sel_fg = parse_colors_toml(toml_no_sel_fg).expect("palette");
+        let ghostty_no_sel_fg = super::build_ghostty_theme_from_palette(&palette_no_sel_fg);
+        assert!(ghostty_no_sel_fg.contains("selection-background = #cdd6f4\n"));
+        assert!(ghostty_no_sel_fg.contains("selection-foreground = #111111\n"));
     }
 
     #[test]

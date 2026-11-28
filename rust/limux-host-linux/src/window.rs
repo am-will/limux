@@ -3856,6 +3856,7 @@ fn reload_theme_and_terminal_config(state: &State, style_manager: &adw::StyleMan
         &config_snapshot.appearance,
     );
     reload_app_css(state, &config_snapshot);
+    sync_omarchy_theme_watcher(state);
 }
 
 fn sync_omarchy_theme_watcher(state: &State) {
@@ -3878,7 +3879,7 @@ fn sync_omarchy_theme_watcher(state: &State) {
             return;
         };
         let ui_theme = state.borrow().config.borrow().appearance.ui_theme;
-        if crate::omarchy_theme::should_watch_omarchy(ui_theme) {
+        if ui_theme != app_config::UiTheme::Default {
             reload_theme_and_terminal_config(&state, &style_manager);
         }
     });

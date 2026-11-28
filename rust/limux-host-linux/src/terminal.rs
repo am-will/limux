@@ -971,27 +971,45 @@ fn load_ghostty_config() -> ghostty_config_t {
     load_ghostty_config_with_font(&terminal_font)
 }
 
+fn ghostty_config_sets_theme(contents: Option<&str>) -> bool {
+    contents
+        .and_then(|contents| crate::ghostty_config::read_ghostty_value(contents, "theme"))
+        .is_some_and(|value| {
+            !crate::ghostty_config::strip_optional_quotes(&value)
+                .trim()
+                .is_empty()
+        })
+}
+
 fn load_ghostty_config_with_font(
     terminal_font: &crate::terminal_font::TerminalFontConfig,
 ) -> ghostty_config_t {
     const OVERLAY_PATH: &[u8] = b"/limux/terminal-font.ghostty\0";
 
     unsafe {
-        let config = ghostty_config_new();
+        let mut config = ghostty_config_new();
         unbind_unsupported_default_keybinds(config);
-        if CURRENT_OMARCHY_THEME_ENABLED.load(Ordering::Relaxed) {
+        ghostty_config_load_default_files(config);
+        ghostty_config_load_recursive_files(config);
+        let mut base_contents = serialized_config(config);
+        if CURRENT_OMARCHY_THEME_ENABLED.load(Ordering::Relaxed)
+            && !ghostty_config_sets_theme(base_contents.as_deref())
+        {
             if let Some(omarchy_overlay) = crate::omarchy_theme::load_ghostty_theme_overlay() {
+                ghostty_config_free(config);
+                config = ghostty_config_new();
+                unbind_unsupported_default_keybinds(config);
                 ghostty_config_load_string(
                     config,
                     omarchy_overlay.as_ptr().cast::<c_char>(),
                     omarchy_overlay.len(),
                     c"/limux/omarchy-theme.ghostty".as_ptr(),
                 );
+                ghostty_config_load_default_files(config);
+                ghostty_config_load_recursive_files(config);
+                base_contents = serialized_config(config);
             }
         }
-        ghostty_config_load_default_files(config);
-        ghostty_config_load_recursive_files(config);
-        let base_contents = serialized_config(config);
         if let Some(contents) = base_contents.as_deref() {
             let defaults =
                 crate::ghostty_config::GhosttyFontDefaults::from_config_contents(contents);
@@ -5073,5 +5091,21 @@ mod tests {
             ))),
             None
         );
+    }
+
+    #[test]
+    fn ghostty_config_sets_theme_detects_non_empty_and_cleared_themes() {
+        assert!(!ghostty_config_sets_theme(None));
+        assert!(!ghostty_config_sets_theme(Some("theme = \n")));
+        assert!(!ghostty_config_sets_theme(Some("theme = \"\"\n")));
+        assert!(ghostty_config_sets_theme(Some(
+            "theme = Catppuccin Mocha\n"
+        )));
+        assert!(ghostty_config_sets_theme(Some(
+            "theme = light:Catppuccin Latte,dark:Catppuccin Mocha\n"
+        )));
+        assert!(!ghostty_config_sets_theme(Some(
+            "theme = Catppuccin Mocha\ntheme = \n"
+        )));
     }
 }
