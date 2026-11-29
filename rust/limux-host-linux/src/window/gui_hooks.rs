@@ -125,10 +125,12 @@ fn launch_hook(
     default_action_runs: bool,
     context: &GuiHookContext,
 ) {
-    let socket = limux_control::socket_path::resolve_socket_path(
-        None,
-        limux_control::socket_path::SocketMode::Runtime,
-    );
+    let socket = state.borrow().control_socket_path().unwrap_or_else(|| {
+        limux_control::socket_path::resolve_socket_path(
+            None,
+            limux_control::socket_path::SocketMode::Runtime,
+        )
+    });
     let (env, unset) = hook_launch_environment(
         event,
         default_action_runs,
