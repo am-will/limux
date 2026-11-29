@@ -54,7 +54,7 @@ Release packages need glibc 2.39 or newer: Ubuntu 24.04, Debian 13, Fedora 40, A
 | **Fedora** | `sudo dnf install ./limux-*.x86_64.rpm` |
 | **Arch Linux** | `yay -S limux-bin` |
 | **AppImage** | `chmod +x Limux-*.AppImage`, then `./Limux-*-x86_64.AppImage` |
-| **Tarball, no root** | `./install.sh --prefix="$HOME/.local"` |
+| **Tarball, no root** | Unpack `limux-*-linux-x86_64.tar.gz`, then run `./install.sh --prefix="$HOME/.local"` inside it |
 | **Source** | See [Build from source](#build-from-source) |
 
 Start it from your application menu, or run `limux`.
@@ -158,10 +158,10 @@ cd limux
 ./scripts/build-ghostty.sh
 cargo build --release
 
-LD_LIBRARY_PATH=ghostty/zig-out/lib:$LD_LIBRARY_PATH ./target/release/limux
+LD_LIBRARY_PATH="ghostty/zig-out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./target/release/limux
 ```
 
-`./scripts/package.sh` builds the binary, bundles `libghostty-internal.so`, icons, and an install script into a tarball. It rebuilds the library with `ReleaseFast` and `-Dcpu=baseline`, so it also needs Zig 0.16.0 and an initialized Ghostty submodule.
+`./scripts/package.sh` builds the CLI and host binaries, bundles `libghostty-internal.so`, icons, and `install.sh`, and writes release packages (tarball, `.deb`, and when available, `.rpm` and `.AppImage`) into `dist/`. It rebuilds the library with `ReleaseFast` and `-Dcpu=baseline`, so it also needs Zig 0.16.0 and an initialized Ghostty submodule.
 
 ## Contributing
 
