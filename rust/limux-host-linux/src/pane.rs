@@ -2054,15 +2054,6 @@ fn open_url_in_external_browser(url: &str) {
     spawn_xdg_open(url);
 }
 
-fn resolve_terminal_socket_path(bound_socket_path: Option<&Path>) -> PathBuf {
-    bound_socket_path.map(Path::to_path_buf).unwrap_or_else(|| {
-        limux_control::socket_path::resolve_socket_path(
-            None,
-            limux_control::socket_path::SocketMode::Runtime,
-        )
-    })
-}
-
 fn build_terminal_env(internals: &Rc<PaneInternals>, tab_id: &str) -> Vec<(String, String)> {
     let pane_widget: gtk::Widget = internals.pane_outer.clone().upcast();
     let workspace_id_for_env = (internals.callbacks.workspace_for_pane)(&pane_widget);
@@ -2075,10 +2066,18 @@ fn build_terminal_env(internals: &Rc<PaneInternals>, tab_id: &str) -> Vec<(Strin
     extra_env.push(("LIMUX_PANE_ID".to_string(), internals.pane_id.to_string()));
     extra_env.push(("LIMUX_TAB_ID".to_string(), tab_id.to_string()));
     extra_env.extend(crate::terminal_child_environment_overrides());
-    if let Some(sock) =
-        resolve_terminal_socket_path(internals.callbacks.control_socket_path.as_deref()).to_str()
+    if let Some(sock) = internals
+        .callbacks
+        .control_socket_path
+        .as_deref()
+        .and_then(|path| path.to_str())
     {
         extra_env.push(("LIMUX_SOCKET".to_string(), sock.to_string()));
+    } else {
+        // When this host has no bound control socket, clear any inherited
+        // socket variables so terminals do not silently target another window.
+        extra_env.push(("LIMUX_SOCKET".to_string(), String::new()));
+        extra_env.push(("LIMUX_SOCKET_PATH".to_string(), String::new()));
     }
     extra_env
 }

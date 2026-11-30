@@ -372,10 +372,11 @@ fn remove_existing_socket(path: &Path) -> io::Result<()> {
             io::ErrorKind::AddrInUse,
             format!("socket already in use at {}", path.display()),
         )),
-        Err(error) if is_stale_socket_error(&error) => {
-            fs::remove_file(path)?;
-            Ok(())
-        }
+        Err(error) if is_stale_socket_error(&error) => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(remove_error) => Err(remove_error),
+        },
         Err(error) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("refusing to replace socket at {}: {error}", path.display()),
@@ -699,9 +700,10 @@ mod tests {
 
         let first = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind first");
         let first_id = socket_identity(&socket_path).expect("first identity");
-        drop(first);
 
-        // Replace with a second socket at the same path.
+        // Keep `first` open while unlinking and rebinding `socket_path` so the
+        // kernel cannot recycle `first_id`'s inode on filesystems like ext4.
+        fs::remove_file(&socket_path).expect("unlink first socket");
         let _second = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind second");
         let second_id = socket_identity(&socket_path).expect("second identity");
         assert_ne!(first_id, second_id);
@@ -718,6 +720,7 @@ mod tests {
         );
         assert!(!socket_path.exists());
         assert!(!remove_owned_socket(&socket_path, second_id).expect("missing socket is ok"));
+        drop(first);
     }
 
     #[test]
@@ -730,8 +733,8 @@ mod tests {
 
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
-            drop(holder);
             let _ = remove_owned_socket(&release_path, holder_id);
+            drop(holder);
         });
 
         let policy = SocketBindPolicy {

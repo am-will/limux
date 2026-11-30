@@ -9354,6 +9354,18 @@ fn new_instance_command(exe: &Path) -> std::process::Command {
             None => command.env_remove(name),
         };
     }
+    // New windows must negotiate their own control socket rather than
+    // inheriting the parent instance's socket or terminal identity.
+    for var in [
+        "LIMUX_SOCKET",
+        "LIMUX_SOCKET_PATH",
+        "LIMUX_WORKSPACE_ID",
+        "LIMUX_PANE_ID",
+        "LIMUX_SURFACE_ID",
+        "LIMUX_TAB_ID",
+    ] {
+        command.env_remove(var);
+    }
     command
 }
 
@@ -9680,6 +9692,26 @@ mod tests {
         let launcher = dir.path().join("appimage-host-launcher.sh");
         std::fs::write(&launcher, "").unwrap();
         assert_eq!(program(), launcher);
+
+        let command = super::new_instance_command(&exe);
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
+            .collect();
+        for var in [
+            "LIMUX_SOCKET",
+            "LIMUX_SOCKET_PATH",
+            "LIMUX_WORKSPACE_ID",
+            "LIMUX_PANE_ID",
+            "LIMUX_SURFACE_ID",
+            "LIMUX_TAB_ID",
+        ] {
+            assert_eq!(
+                envs.get(var),
+                Some(&false),
+                "new_instance_command must remove inherited {var}"
+            );
+        }
     }
 
     #[test]

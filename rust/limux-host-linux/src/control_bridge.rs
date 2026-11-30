@@ -1985,11 +1985,28 @@ pub fn start(dispatch: fn(ControlCommand)) -> Result<ControlServerHandle, String
 
     let primary_path = resolve_socket_path(None, SocketMode::Runtime);
     let control_mode = SocketControlMode::from_env_for_server();
-    let policy = SocketBindPolicy::runtime(
-        control_mode.requires_owner_only_socket(),
-        !has_explicit_socket_env(),
-    );
+    let allow_fallback = !has_explicit_socket_env()
+        || std::env::var_os("LIMUX_SURFACE_ID").is_some_and(|value| !value.is_empty());
+    let policy =
+        SocketBindPolicy::runtime(control_mode.requires_owner_only_socket(), allow_fallback);
     start_with_policy(&primary_path, policy, control_mode, dispatch)
+}
+
+/// Keeps the bound listener open until after `remove_owned_socket` runs on drop,
+/// preventing inode recycling and TOCTOU races with restarting instances.
+struct OwnedControlListener {
+    bound: BoundSocketListener,
+}
+
+impl Drop for OwnedControlListener {
+    fn drop(&mut self) {
+        if let Err(error) = remove_owned_socket(&self.bound.path, self.bound.identity) {
+            eprintln!(
+                "limux: failed to remove control socket ({}): {error}",
+                self.bound.path.display()
+            );
+        }
+    }
 }
 
 fn start_with_policy(
@@ -1998,20 +2015,21 @@ fn start_with_policy(
     control_mode: SocketControlMode,
     dispatch: CommandDispatcher,
 ) -> Result<ControlServerHandle, String> {
-    let bound = bind_listener_with_policy(primary_path, policy).map_err(|error| {
-        let detail = format!(
-            "control socket bind failed ({}): {error}",
-            primary_path.display()
-        );
-        eprintln!("limux: {detail}");
-        detail
-    })?;
+    let owned = OwnedControlListener {
+        bound: bind_listener_with_policy(primary_path, policy).map_err(|error| {
+            let detail = format!(
+                "control socket bind failed ({}): {error}",
+                primary_path.display()
+            );
+            eprintln!("limux: {detail}");
+            detail
+        })?,
+    };
 
-    if let Err(error) = bound.listener.set_nonblocking(true) {
-        let _ = remove_owned_socket(&bound.path, bound.identity);
+    if let Err(error) = owned.bound.listener.set_nonblocking(true) {
         let detail = format!(
             "failed to configure control socket ({}): {error}",
-            bound.path.display()
+            owned.bound.path.display()
         );
         eprintln!("limux: {detail}");
         return Err(detail);
@@ -2020,21 +2038,19 @@ fn start_with_policy(
     let (wakeup_rx, wakeup_tx) = match UnixStream::pair() {
         Ok(pair) => pair,
         Err(error) => {
-            let _ = remove_owned_socket(&bound.path, bound.identity);
             let detail = format!("failed to create control socket wakeup pipe: {error}");
             eprintln!("limux: {detail}");
             return Err(detail);
         }
     };
     if let Err(error) = wakeup_rx.set_nonblocking(true) {
-        let _ = remove_owned_socket(&bound.path, bound.identity);
         let detail = format!("failed to configure control socket wakeup pipe: {error}");
         eprintln!("limux: {detail}");
         return Err(detail);
     }
 
-    let socket_path = bound.path.clone();
-    let is_fallback = bound.is_fallback;
+    let socket_path = owned.bound.path.clone();
+    let is_fallback = owned.bound.is_fallback;
     if is_fallback {
         eprintln!(
             "limux: primary control socket ({}) is in use; using instance socket at {}",
@@ -2047,16 +2063,13 @@ fn start_with_policy(
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let thread_shutdown = Arc::clone(&shutdown);
-    let cleanup_path = bound.path.clone();
-    let cleanup_identity = bound.identity;
 
     let thread = std::thread::Builder::new()
         .name("limux-control".into())
         .spawn(move || {
-            run_accept_loop(bound, wakeup_rx, thread_shutdown, control_mode, dispatch);
+            run_accept_loop(owned, wakeup_rx, thread_shutdown, control_mode, dispatch);
         })
         .map_err(|error| {
-            let _ = remove_owned_socket(&cleanup_path, cleanup_identity);
             let detail = format!("failed to spawn control server thread: {error}");
             eprintln!("limux: {detail}");
             detail
@@ -2073,22 +2086,16 @@ fn start_with_policy(
 }
 
 fn run_accept_loop(
-    bound: BoundSocketListener,
+    owned: OwnedControlListener,
     wakeup_rx: UnixStream,
     shutdown: Arc<AtomicBool>,
     control_mode: SocketControlMode,
     dispatch: CommandDispatcher,
 ) {
-    let BoundSocketListener {
-        listener,
-        path,
-        identity,
-        ..
-    } = bound;
     let active_connections = Arc::new(AtomicUsize::new(0));
     let mut fds = [
         libc::pollfd {
-            fd: listener.as_raw_fd(),
+            fd: owned.bound.listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -2113,16 +2120,23 @@ fn run_accept_loop(
             break;
         }
         if shutdown.load(Ordering::Acquire)
-            || (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+            || (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
         {
             break;
         }
+        if (fds[0].revents & libc::POLLNVAL) != 0 {
+            eprintln!("limux: control listener fd became invalid; stopping control server");
+            break;
+        }
         if (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+            let mut fatal_listener_error = false;
+            let mut transient_accept_error = false;
             loop {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                match listener.accept() {
+                match owned.bound.listener.accept() {
                     Ok((stream, _)) => {
                         if let Err(error) = stream.set_nonblocking(false) {
                             eprintln!("limux: failed to configure control client socket: {error}");
@@ -2165,20 +2179,29 @@ fn run_accept_loop(
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         eprintln!("limux: control accept error: {error}");
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+                        ) {
+                            fatal_listener_error = true;
+                        } else {
+                            transient_accept_error = true;
+                        }
                         break;
                     }
                 }
             }
+            if fatal_listener_error {
+                break;
+            }
+            if (transient_accept_error || (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0)
+                && !shutdown.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
-
-    drop(listener);
-    if let Err(error) = remove_owned_socket(&path, identity) {
-        eprintln!(
-            "limux: failed to remove control socket ({}): {error}",
-            path.display()
-        );
-    }
+    drop(owned);
 }
 
 #[cfg(test)]
