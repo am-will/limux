@@ -304,6 +304,8 @@ pub struct PaneCallbacks {
     /// Resolve the workspace id for a given pane widget. May be `None` while
     /// the pane is still being constructed; callers treat that as "unknown".
     pub workspace_for_pane: Box<PaneWorkspaceLookupCallback>,
+    /// Actual control socket path bound by the host window, when available.
+    pub control_socket_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -2064,13 +2066,18 @@ fn build_terminal_env(internals: &Rc<PaneInternals>, tab_id: &str) -> Vec<(Strin
     extra_env.push(("LIMUX_PANE_ID".to_string(), internals.pane_id.to_string()));
     extra_env.push(("LIMUX_TAB_ID".to_string(), tab_id.to_string()));
     extra_env.extend(crate::terminal_child_environment_overrides());
-    if let Some(sock) = limux_control::socket_path::resolve_socket_path(
-        None,
-        limux_control::socket_path::SocketMode::Runtime,
-    )
-    .to_str()
+    if let Some(sock) = internals
+        .callbacks
+        .control_socket_path
+        .as_deref()
+        .and_then(|path| path.to_str())
     {
         extra_env.push(("LIMUX_SOCKET".to_string(), sock.to_string()));
+    } else {
+        // When this host has no bound control socket, clear any inherited
+        // socket variables so terminals do not silently target another window.
+        extra_env.push(("LIMUX_SOCKET".to_string(), String::new()));
+        extra_env.push(("LIMUX_SOCKET_PATH".to_string(), String::new()));
     }
     extra_env
 }
@@ -5857,6 +5864,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
 
@@ -6001,6 +6009,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
         let wait_for_release = |content: &gtk::Widget| {
@@ -6125,6 +6134,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
 
@@ -6256,6 +6266,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
         let wait_until = |what: &str, done: &dyn Fn() -> bool| {
@@ -6410,6 +6421,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
         let source = create_pane(callbacks(), shortcuts.clone(), None, None, true);
@@ -6563,6 +6575,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
 
@@ -6645,6 +6658,7 @@ mod tests {
             on_split_with_tab: Box::new(|_, _, _, _, _| {}),
             current_config: Box::new(move || config.clone()),
             workspace_for_pane: Box::new(|_| None),
+            control_socket_path: None,
         });
 
         let pane = create_pane(callbacks, shortcuts, None, None, true);
@@ -6749,6 +6763,7 @@ mod tests {
             on_split_with_tab: Box::new(|_, _, _, _, _| {}),
             current_config: Box::new(move || config.clone()),
             workspace_for_pane: Box::new(|_| None),
+            control_socket_path: None,
         });
 
         let first_url = "data:text/plain,first";

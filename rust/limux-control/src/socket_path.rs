@@ -8,6 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const LIMUX_SOCKET_ENV: &str = "LIMUX_SOCKET";
 const LIMUX_SOCKET_PATH_ENV: &str = "LIMUX_SOCKET_PATH";
@@ -16,6 +17,8 @@ const RUNTIME_SOCKET_NAME: &str = "limux.sock";
 const DEBUG_SOCKET_NAME: &str = "limux-debug.sock";
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const SOCKET_FILE_MODE: u32 = 0o600;
+pub const DEFAULT_BIND_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
+pub const DEFAULT_BIND_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketMode {
@@ -166,6 +169,130 @@ pub fn ensure_private_runtime_subdir(name: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn has_explicit_socket_env() -> bool {
+    get_env_path(LIMUX_SOCKET_ENV).is_some() || get_env_path(LIMUX_SOCKET_PATH_ENV).is_some()
+}
+
+pub fn instance_socket_path(base_path: &Path, pid: u32) -> PathBuf {
+    let file_name = match (
+        base_path.file_stem().and_then(|stem| stem.to_str()),
+        base_path.extension().and_then(|ext| ext.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !stem.is_empty() && !ext.is_empty() => {
+            format!("{stem}-{pid}.{ext}")
+        }
+        (Some(stem), _) if !stem.is_empty() => format!("{stem}-{pid}.sock"),
+        _ => format!("limux-{pid}.sock"),
+    };
+    base_path.with_file_name(file_name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+pub fn socket_identity(path: &Path) -> io::Result<SocketIdentity> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok(SocketIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+/// Remove `path` only if it still refers to the exact inode created by this process.
+pub fn remove_owned_socket(path: &Path, expected: SocketIdentity) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.dev() != expected.dev || metadata.ino() != expected.ino {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SocketBindPolicy {
+    pub mode: SocketMode,
+    pub owner_only: bool,
+    pub allow_instance_fallback: bool,
+    pub retry_timeout: Duration,
+    pub retry_interval: Duration,
+}
+
+impl SocketBindPolicy {
+    pub fn runtime(owner_only: bool, allow_instance_fallback: bool) -> Self {
+        Self {
+            mode: SocketMode::Runtime,
+            owner_only,
+            allow_instance_fallback,
+            retry_timeout: DEFAULT_BIND_RETRY_TIMEOUT,
+            retry_interval: DEFAULT_BIND_RETRY_INTERVAL,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BoundSocketListener {
+    pub listener: StdUnixListener,
+    pub path: PathBuf,
+    pub identity: SocketIdentity,
+    pub is_fallback: bool,
+}
+
+pub fn bind_listener_with_policy(
+    primary_path: &Path,
+    policy: SocketBindPolicy,
+) -> io::Result<BoundSocketListener> {
+    let deadline = Instant::now() + policy.retry_timeout;
+
+    let last_error = loop {
+        match bind_listener(primary_path, policy.mode, policy.owner_only) {
+            Ok(listener) => {
+                let identity = socket_identity(primary_path)?;
+                return Ok(BoundSocketListener {
+                    listener,
+                    path: primary_path.to_path_buf(),
+                    identity,
+                    is_fallback: false,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                let now = Instant::now();
+                if now < deadline && !policy.retry_interval.is_zero() {
+                    std::thread::sleep(policy.retry_interval.min(deadline - now));
+                    continue;
+                }
+                break error;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+
+    if policy.allow_instance_fallback {
+        let fallback_path = instance_socket_path(primary_path, std::process::id());
+        if fallback_path != primary_path {
+            let listener = bind_listener(&fallback_path, policy.mode, policy.owner_only)?;
+            let identity = socket_identity(&fallback_path)?;
+            return Ok(BoundSocketListener {
+                listener,
+                path: fallback_path,
+                identity,
+                is_fallback: true,
+            });
+        }
+    }
+
+    Err(last_error)
+}
+
 pub fn resolve_socket_path(explicit: Option<PathBuf>, mode: SocketMode) -> PathBuf {
     if let Some(path) = explicit {
         return path;
@@ -245,10 +372,11 @@ fn remove_existing_socket(path: &Path) -> io::Result<()> {
             io::ErrorKind::AddrInUse,
             format!("socket already in use at {}", path.display()),
         )),
-        Err(error) if is_stale_socket_error(&error) => {
-            fs::remove_file(path)?;
-            Ok(())
-        }
+        Err(error) if is_stale_socket_error(&error) => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(remove_error) => Err(remove_error),
+        },
         Err(error) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("refusing to replace socket at {}: {error}", path.display()),
@@ -551,5 +679,118 @@ mod tests {
         prepare_socket_path(&socket_path, SocketMode::Runtime, true)
             .expect("stale socket should be removed");
         assert!(!socket_path.exists());
+    }
+
+    #[test]
+    fn instance_socket_path_inserts_pid_before_extension() {
+        assert_eq!(
+            instance_socket_path(Path::new("/run/user/1000/limux/limux.sock"), 4242),
+            PathBuf::from("/run/user/1000/limux/limux-4242.sock")
+        );
+        assert_eq!(
+            instance_socket_path(Path::new("/tmp/custom-control"), 99),
+            PathBuf::from("/tmp/custom-control-99.sock")
+        );
+    }
+
+    #[test]
+    fn remove_owned_socket_only_unlinks_matching_inode() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let socket_path = temp_dir.path().join("limux.sock");
+
+        let first = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind first");
+        let first_id = socket_identity(&socket_path).expect("first identity");
+
+        // Keep `first` open while unlinking and rebinding `socket_path` so the
+        // kernel cannot recycle `first_id`'s inode on filesystems like ext4.
+        fs::remove_file(&socket_path).expect("unlink first socket");
+        let _second = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind second");
+        let second_id = socket_identity(&socket_path).expect("second identity");
+        assert_ne!(first_id, second_id);
+
+        assert!(
+            !remove_owned_socket(&socket_path, first_id).expect("stale identity check"),
+            "must not unlink a socket owned by another instance"
+        );
+        assert!(socket_path.exists());
+
+        assert!(
+            remove_owned_socket(&socket_path, second_id).expect("owned unlink"),
+            "must unlink the socket matching our inode"
+        );
+        assert!(!socket_path.exists());
+        assert!(!remove_owned_socket(&socket_path, second_id).expect("missing socket is ok"));
+        drop(first);
+    }
+
+    #[test]
+    fn bind_listener_with_policy_retries_and_claims_primary_after_release() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let socket_path = temp_dir.path().join("limux.sock");
+        let holder = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind holder");
+        let holder_id = socket_identity(&socket_path).expect("holder identity");
+        let release_path = socket_path.clone();
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = remove_owned_socket(&release_path, holder_id);
+            drop(holder);
+        });
+
+        let policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: true,
+            retry_timeout: Duration::from_millis(500),
+            retry_interval: Duration::from_millis(15),
+        };
+        let bound = bind_listener_with_policy(&socket_path, policy).expect("claim after release");
+        releaser.join().expect("releaser thread");
+
+        assert_eq!(bound.path, socket_path);
+        assert!(!bound.is_fallback);
+    }
+
+    #[test]
+    fn bind_listener_with_policy_falls_back_to_instance_socket_when_primary_busy() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let socket_path = temp_dir.path().join("limux.sock");
+        let _holder = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind holder");
+
+        let policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: true,
+            retry_timeout: Duration::from_millis(40),
+            retry_interval: Duration::from_millis(10),
+        };
+        let bound =
+            bind_listener_with_policy(&socket_path, policy).expect("bind fallback instance socket");
+
+        assert!(bound.is_fallback);
+        assert_eq!(
+            bound.path,
+            instance_socket_path(&socket_path, std::process::id())
+        );
+        assert!(bound.path.exists());
+        assert!(remove_owned_socket(&bound.path, bound.identity).expect("cleanup fallback"));
+    }
+
+    #[test]
+    fn bind_listener_with_policy_does_not_fallback_when_disabled() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let socket_path = temp_dir.path().join("limux.sock");
+        let _holder = bind_listener(&socket_path, SocketMode::Runtime, true).expect("bind holder");
+
+        let policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: false,
+            retry_timeout: Duration::from_millis(30),
+            retry_interval: Duration::from_millis(10),
+        };
+        let error = bind_listener_with_policy(&socket_path, policy)
+            .expect_err("explicit socket should fail without fallback");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     }
 }

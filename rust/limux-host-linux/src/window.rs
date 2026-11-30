@@ -160,9 +160,16 @@ pub(crate) struct AppState {
     _desktop_notification_token_signal: Option<gio::SignalSubscription>,
     _desktop_notification_action_signal: Option<gio::SignalSubscription>,
     _desktop_notification_closed_signal: Option<gio::SignalSubscription>,
+    control_server: Option<crate::control_bridge::ControlServerHandle>,
 }
 
 impl AppState {
+    pub(crate) fn control_socket_path(&self) -> Option<PathBuf> {
+        self.control_server
+            .as_ref()
+            .map(|server| server.socket_path().to_path_buf())
+    }
+
     fn active_workspace(&self) -> Option<&Workspace> {
         self.workspaces.get(self.active_idx)
     }
@@ -2207,6 +2214,7 @@ pub fn build_window(app: &adw::Application) {
         _desktop_notification_token_signal: None,
         _desktop_notification_action_signal: None,
         _desktop_notification_closed_signal: None,
+        control_server: None,
     }));
     CONTROL_STATE.with(|slot| {
         *slot.borrow_mut() = Some(state.clone());
@@ -2461,6 +2469,9 @@ pub fn build_window(app: &adw::Application) {
                 }
             }
             stop_session_saves_for_shutdown(&state);
+            if let Some(mut control_server) = state.borrow_mut().control_server.take() {
+                control_server.stop();
+            }
             if let Some(watcher) = state.borrow_mut().omarchy_theme_watcher.take() {
                 watcher.stop();
             }
@@ -2482,6 +2493,16 @@ pub fn build_window(app: &adw::Application) {
             glib::Propagation::Proceed
         });
     }
+
+    // Bind the control socket before restoring tabs so spawned terminals and
+    // GUI hooks inherit the exact socket path owned by this host instance.
+    let control_bind_error = match crate::control_bridge::start(dispatch_control_command) {
+        Ok(server) => {
+            state.borrow_mut().control_server = Some(server);
+            None
+        }
+        Err(error) => Some(error),
+    };
 
     match crate::session_store::SessionStore::load() {
         Ok((store, loaded)) => {
@@ -2510,9 +2531,17 @@ pub fn build_window(app: &adw::Application) {
         }
     }
 
-    crate::control_bridge::start(dispatch_control_command);
-
     window.present();
+
+    if let Some(error) = control_bind_error {
+        show_runtime_error(
+            &state,
+            "Control socket unavailable",
+            &format!(
+                "Limux could not start its control socket ({error}). CLI commands and agent hook notifications will not reach this window."
+            ),
+        );
+    }
 
     // Realize every restored tab so background agents come back on their own.
     // Without this, a restored session stays dead until its tab is clicked.
@@ -8081,6 +8110,7 @@ pub(crate) fn create_pane_for_workspace(
     let state_for_config = state.clone();
     let ws_id_split_with_tab = ws_id.to_string();
     let ws_id_for_env = ws_id.to_string();
+    let control_socket_path = state.borrow().control_socket_path();
 
     let callbacks = Rc::new(PaneCallbacks {
         workspace_id: ws_id.to_string(),
@@ -8292,6 +8322,7 @@ pub(crate) fn create_pane_for_workspace(
             s.config.clone()
         }),
         workspace_for_pane: Box::new(move |_pane_widget| Some(ws_id_for_env.clone())),
+        control_socket_path,
     });
 
     pane::create_pane(
@@ -9323,6 +9354,18 @@ fn new_instance_command(exe: &Path) -> std::process::Command {
             None => command.env_remove(name),
         };
     }
+    // New windows must negotiate their own control socket rather than
+    // inheriting the parent instance's socket or terminal identity.
+    for var in [
+        "LIMUX_SOCKET",
+        "LIMUX_SOCKET_PATH",
+        "LIMUX_WORKSPACE_ID",
+        "LIMUX_PANE_ID",
+        "LIMUX_SURFACE_ID",
+        "LIMUX_TAB_ID",
+    ] {
+        command.env_remove(var);
+    }
     command
 }
 
@@ -9649,6 +9692,26 @@ mod tests {
         let launcher = dir.path().join("appimage-host-launcher.sh");
         std::fs::write(&launcher, "").unwrap();
         assert_eq!(program(), launcher);
+
+        let command = super::new_instance_command(&exe);
+        let envs: std::collections::HashMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.is_some()))
+            .collect();
+        for var in [
+            "LIMUX_SOCKET",
+            "LIMUX_SOCKET_PATH",
+            "LIMUX_WORKSPACE_ID",
+            "LIMUX_PANE_ID",
+            "LIMUX_SURFACE_ID",
+            "LIMUX_TAB_ID",
+        ] {
+            assert_eq!(
+                envs.get(var),
+                Some(&false),
+                "new_instance_command must remove inherited {var}"
+            );
+        }
     }
 
     #[test]
@@ -10800,6 +10863,7 @@ mod tests {
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
+                control_socket_path: None,
             })
         };
 

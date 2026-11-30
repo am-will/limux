@@ -108,6 +108,13 @@ fn hook_launch_environment(
     }
     if let Some(socket) = socket {
         env.push(("LIMUX_SOCKET".to_string(), socket.to_string()));
+    } else {
+        if show_terminal {
+            env.push(("LIMUX_SOCKET".to_string(), String::new()));
+            env.push(("LIMUX_SOCKET_PATH".to_string(), String::new()));
+        }
+        unset.push("LIMUX_SOCKET");
+        unset.push("LIMUX_SOCKET_PATH");
     }
     unset.extend(
         INHERITED_IDENTITY_VARS
@@ -125,16 +132,13 @@ fn launch_hook(
     default_action_runs: bool,
     context: &GuiHookContext,
 ) {
-    let socket = limux_control::socket_path::resolve_socket_path(
-        None,
-        limux_control::socket_path::SocketMode::Runtime,
-    );
+    let socket = state.borrow().control_socket_path();
     let (env, unset) = hook_launch_environment(
         event,
         default_action_runs,
         context,
         hook.show_terminal,
-        socket.to_str(),
+        socket.as_deref().and_then(|path| path.to_str()),
     );
     let cwd = context
         .folder
@@ -593,6 +597,32 @@ mod tests {
         assert_eq!(child_env.get("LIMUX_SURFACE_ID"), Some(&None));
         assert_eq!(child_env.get("LIMUX_PANE_ID"), Some(&None));
         assert_eq!(child_env.get("LIMUX_TAB_ID"), Some(&None));
+    }
+
+    #[test]
+    fn hook_environment_unsets_socket_when_host_control_socket_is_unavailable() {
+        let (bg_env, bg_unset) = hook_launch_environment(
+            GuiHookEvent::OnWorkspaceCreate,
+            true,
+            &GuiHookContext::default(),
+            false,
+            None,
+        );
+        assert!(!bg_env.iter().any(|(name, _)| name == "LIMUX_SOCKET"));
+        assert!(bg_unset.contains(&"LIMUX_SOCKET"));
+        assert!(bg_unset.contains(&"LIMUX_SOCKET_PATH"));
+
+        let (term_env, term_unset) = hook_launch_environment(
+            GuiHookEvent::OnWorkspaceCreate,
+            true,
+            &GuiHookContext::default(),
+            true,
+            None,
+        );
+        assert!(term_env.contains(&("LIMUX_SOCKET".to_string(), String::new())));
+        assert!(term_env.contains(&("LIMUX_SOCKET_PATH".to_string(), String::new())));
+        assert!(term_unset.contains(&"LIMUX_SOCKET"));
+        assert!(term_unset.contains(&"LIMUX_SOCKET_PATH"));
     }
 
     #[test]

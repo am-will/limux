@@ -40,6 +40,7 @@ fn pane_callbacks(
         on_split_with_tab: Box::new(|_, _, _, _, _| {}),
         current_config: Box::new(move || config.clone()),
         workspace_for_pane: Box::new(|_| None),
+        control_socket_path: None,
     })
 }
 

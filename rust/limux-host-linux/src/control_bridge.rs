@@ -1,8 +1,10 @@
 //! Bridge the limux control socket onto the GTK host state.
 
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +13,10 @@ use gtk::glib;
 use gtk4 as gtk;
 use limux_control::auth::{self, SocketControlMode};
 use limux_control::request_io::{self, read_request_frame};
-use limux_control::socket_path::{bind_listener, resolve_socket_path, SocketMode};
+use limux_control::socket_path::{
+    bind_listener_with_policy, has_explicit_socket_env, remove_owned_socket, resolve_socket_path,
+    BoundSocketListener, SocketBindPolicy, SocketMode,
+};
 use limux_protocol::{parse_v1_command_envelope, V2Request, V2Response};
 use serde_json::{json, Map, Value};
 
@@ -1915,9 +1920,51 @@ fn command_needs_browser_sandbox(command: &ControlCommand) -> bool {
     )
 }
 
+type CommandDispatcher = Arc<dyn Fn(ControlCommand, &Arc<Delivery>) + Send + Sync>;
+
+/// Running control socket server owned by the GTK host window.
+///
+/// Stopping or dropping the handle wakes the accept loop, closes the listener,
+/// and unlinks the bound socket file if it still matches our inode.
+pub struct ControlServerHandle {
+    socket_path: PathBuf,
+    #[cfg(test)]
+    is_fallback: bool,
+    shutdown: Arc<AtomicBool>,
+    wakeup_tx: Option<UnixStream>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlServerHandle {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    #[cfg(test)]
+    pub fn is_fallback(&self) -> bool {
+        self.is_fallback
+    }
+
+    pub fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(mut tx) = self.wakeup_tx.take() {
+            let _ = tx.write_all(&[1]);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for ControlServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Start the control socket server in a background thread and dispatch each
 /// command onto the GTK main context.
-pub fn start(dispatch: fn(ControlCommand)) {
+pub fn start(dispatch: fn(ControlCommand)) -> Result<ControlServerHandle, String> {
     let context = glib::MainContext::default();
     let dispatch = Arc::new(move |command: ControlCommand, delivery: &Arc<Delivery>| {
         let needs_browser_sandbox = command_needs_browser_sandbox(&command);
@@ -1936,34 +1983,170 @@ pub fn start(dispatch: fn(ControlCommand)) {
         });
     });
 
-    std::thread::Builder::new()
+    let primary_path = resolve_socket_path(None, SocketMode::Runtime);
+    let control_mode = SocketControlMode::from_env_for_server();
+    let allow_fallback = !has_explicit_socket_env()
+        || std::env::var_os("LIMUX_SURFACE_ID").is_some_and(|value| !value.is_empty());
+    let policy =
+        SocketBindPolicy::runtime(control_mode.requires_owner_only_socket(), allow_fallback);
+    start_with_policy(&primary_path, policy, control_mode, dispatch)
+}
+
+/// Keeps the bound listener open until after `remove_owned_socket` runs on drop,
+/// preventing inode recycling and TOCTOU races with restarting instances.
+struct OwnedControlListener {
+    bound: BoundSocketListener,
+}
+
+impl Drop for OwnedControlListener {
+    fn drop(&mut self) {
+        if let Err(error) = remove_owned_socket(&self.bound.path, self.bound.identity) {
+            eprintln!(
+                "limux: failed to remove control socket ({}): {error}",
+                self.bound.path.display()
+            );
+        }
+    }
+}
+
+fn start_with_policy(
+    primary_path: &Path,
+    policy: SocketBindPolicy,
+    control_mode: SocketControlMode,
+    dispatch: CommandDispatcher,
+) -> Result<ControlServerHandle, String> {
+    let owned = OwnedControlListener {
+        bound: bind_listener_with_policy(primary_path, policy).map_err(|error| {
+            let detail = format!(
+                "control socket bind failed ({}): {error}",
+                primary_path.display()
+            );
+            eprintln!("limux: {detail}");
+            detail
+        })?,
+    };
+
+    if let Err(error) = owned.bound.listener.set_nonblocking(true) {
+        let detail = format!(
+            "failed to configure control socket ({}): {error}",
+            owned.bound.path.display()
+        );
+        eprintln!("limux: {detail}");
+        return Err(detail);
+    }
+
+    let (wakeup_rx, wakeup_tx) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(error) => {
+            let detail = format!("failed to create control socket wakeup pipe: {error}");
+            eprintln!("limux: {detail}");
+            return Err(detail);
+        }
+    };
+    if let Err(error) = wakeup_rx.set_nonblocking(true) {
+        let detail = format!("failed to configure control socket wakeup pipe: {error}");
+        eprintln!("limux: {detail}");
+        return Err(detail);
+    }
+
+    let socket_path = owned.bound.path.clone();
+    let is_fallback = owned.bound.is_fallback;
+    if is_fallback {
+        eprintln!(
+            "limux: primary control socket ({}) is in use; using instance socket at {}",
+            primary_path.display(),
+            socket_path.display()
+        );
+    } else {
+        eprintln!("limux: control socket at {}", socket_path.display());
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_shutdown = Arc::clone(&shutdown);
+
+    let thread = std::thread::Builder::new()
         .name("limux-control".into())
         .spawn(move || {
-            let path = resolve_socket_path(None, SocketMode::Runtime);
-            let control_mode = SocketControlMode::from_env_for_server();
-            let listener = match bind_listener(
-                &path,
-                SocketMode::Runtime,
-                control_mode.requires_owner_only_socket(),
-            ) {
-                Ok(listener) => listener,
-                Err(error) => {
-                    eprintln!(
-                        "limux: control socket bind failed ({}): {error}",
-                        path.display()
-                    );
-                    return;
+            run_accept_loop(owned, wakeup_rx, thread_shutdown, control_mode, dispatch);
+        })
+        .map_err(|error| {
+            let detail = format!("failed to spawn control server thread: {error}");
+            eprintln!("limux: {detail}");
+            detail
+        })?;
+
+    Ok(ControlServerHandle {
+        socket_path,
+        #[cfg(test)]
+        is_fallback,
+        shutdown,
+        wakeup_tx: Some(wakeup_tx),
+        thread: Some(thread),
+    })
+}
+
+fn run_accept_loop(
+    owned: OwnedControlListener,
+    wakeup_rx: UnixStream,
+    shutdown: Arc<AtomicBool>,
+    control_mode: SocketControlMode,
+    dispatch: CommandDispatcher,
+) {
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let mut fds = [
+        libc::pollfd {
+            fd: owned.bound.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wakeup_rx.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+
+    while !shutdown.load(Ordering::Acquire) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: `fds` points to a valid array of 2 `pollfd` structs for the duration of `poll`.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            eprintln!("limux: control poll error: {error}");
+            break;
+        }
+        if shutdown.load(Ordering::Acquire)
+            || (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+        {
+            break;
+        }
+        if (fds[0].revents & libc::POLLNVAL) != 0 {
+            eprintln!("limux: control listener fd became invalid; stopping control server");
+            break;
+        }
+        if (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+            let mut fatal_listener_error = false;
+            let mut transient_accept_error = false;
+            loop {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
                 }
-            };
-
-            eprintln!("limux: control socket at {}", path.display());
-            let active_connections = Arc::new(AtomicUsize::new(0));
-
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(stream) => {
-                        let Some(slot) = ConnectionSlot::try_acquire(active_connections.clone()) else {
-                            eprintln!("limux: rejecting control client, too many active connections");
+                match owned.bound.listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Err(error) = stream.set_nonblocking(false) {
+                            eprintln!("limux: failed to configure control client socket: {error}");
+                            continue;
+                        }
+                        let Some(slot) = ConnectionSlot::try_acquire(active_connections.clone())
+                        else {
+                            eprintln!(
+                                "limux: rejecting control client, too many active connections"
+                            );
                             continue;
                         };
                         let peer = match auth::authorize_peer(&stream, control_mode) {
@@ -1992,13 +2175,33 @@ pub fn start(dispatch: fn(ControlCommand)) {
                             })
                             .ok();
                     }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         eprintln!("limux: control accept error: {error}");
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+                        ) {
+                            fatal_listener_error = true;
+                        } else {
+                            transient_accept_error = true;
+                        }
+                        break;
                     }
                 }
             }
-        })
-        .expect("failed to spawn control server thread");
+            if fatal_listener_error {
+                break;
+            }
+            if (transient_accept_error || (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0)
+                && !shutdown.load(Ordering::Acquire)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    drop(owned);
 }
 
 #[cfg(test)]
@@ -3391,5 +3594,77 @@ mod tests {
                 reply: tx,
             }
         ));
+    }
+
+    #[test]
+    fn control_server_handle_serves_requests_and_unlinks_socket_on_stop() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let primary_path = temp_dir.path().join("limux.sock");
+        let dispatch: CommandDispatcher = Arc::new(|command, _| {
+            if let ControlCommand::Identify { reply, .. } = command {
+                let _ = reply.send(Ok(json!({ "ok": true })));
+            }
+        });
+        let policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: true,
+            retry_timeout: Duration::from_millis(200),
+            retry_interval: Duration::from_millis(10),
+        };
+
+        let mut server = start_with_policy(
+            &primary_path,
+            policy,
+            SocketControlMode::AllowAll,
+            Arc::clone(&dispatch),
+        )
+        .expect("start primary control server");
+        assert_eq!(server.socket_path(), primary_path.as_path());
+        assert!(!server.is_fallback());
+        assert!(primary_path.exists());
+
+        // Verify a live client gets a response over the bound socket.
+        let mut client = UnixStream::connect(server.socket_path()).expect("connect client");
+        writeln!(
+            client,
+            r#"{{"id":"1","method":"system.identify","params":{{}}}}"#
+        )
+        .expect("write request");
+        client.flush().expect("flush request");
+        let mut reader = io::BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read response");
+        let response: V2Response = serde_json::from_str(&line).expect("parse response");
+        assert!(response.ok, "unexpected error response: {response:?}");
+
+        // While primary is running, a second host falls back to an instance socket.
+        let fallback_policy = SocketBindPolicy {
+            mode: SocketMode::Runtime,
+            owner_only: true,
+            allow_instance_fallback: true,
+            retry_timeout: Duration::from_millis(30),
+            retry_interval: Duration::from_millis(10),
+        };
+        let mut second = start_with_policy(
+            &primary_path,
+            fallback_policy,
+            SocketControlMode::AllowAll,
+            Arc::clone(&dispatch),
+        )
+        .expect("start fallback control server");
+        assert!(second.is_fallback());
+        assert_ne!(second.socket_path(), primary_path.as_path());
+        let second_path = second.socket_path().to_path_buf();
+        assert!(second_path.exists());
+
+        // Stopping the second server removes only its own socket, never the primary's.
+        second.stop();
+        assert!(!second_path.exists());
+        assert!(primary_path.exists());
+
+        // Stopping the primary server unlinks the primary socket cleanly.
+        server.stop();
+        assert!(!primary_path.exists());
     }
 }

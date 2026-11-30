@@ -53,6 +53,7 @@ impl Fixture {
                     on_split_with_tab: Box::new(|_, _, _, _, _| {}),
                     current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                     workspace_for_pane: Box::new(|_| None),
+                    control_socket_path: None,
                 });
                 let pane = create_pane(callbacks, shortcuts.clone(), None, None, true);
                 row.append(&pane);
