@@ -69,6 +69,15 @@ struct EndedAgentHookSession {
     pid: Option<u32>,
 }
 
+/// What `upsert_snapshot` did with a session it found running.
+#[derive(Debug, PartialEq)]
+pub(crate) enum SnapshotOutcome {
+    /// Ended in that terminal; not recorded.
+    Skipped,
+    /// Recorded, replacing these sessions of the same terminal.
+    Recorded(Vec<String>),
+}
+
 pub(crate) struct AgentHookSessionStore {
     path: PathBuf,
     session_dir: PathBuf,
@@ -137,20 +146,31 @@ impl AgentHookSessionStore {
         Ok(best.map(|record| record.session_id.clone()))
     }
 
-    /// Records a session a snapshot found running. Returns the sessions it
-    /// replaced in that terminal, or `None` when the user quit it there.
+    /// Records a session a snapshot found running (only checks it when
+    /// `dry_run`). Skipped when the user quit it in that terminal or its own
+    /// process ended it there.
     pub(crate) fn upsert_snapshot(
         &self,
         mut record: AgentHookSessionRecord,
-    ) -> Result<Option<Vec<String>>> {
+        dry_run: bool,
+    ) -> Result<SnapshotOutcome> {
         let Some(session_id) = normalized(&record.session_id) else {
-            return Ok(Some(Vec::new()));
+            return Ok(SnapshotOutcome::Recorded(Vec::new()));
         };
         record.session_id = session_id.clone();
+        if dry_run {
+            return Ok(
+                if snapshot_is_ended(&self.load()?.ended_sessions, &record) {
+                    SnapshotOutcome::Skipped
+                } else {
+                    SnapshotOutcome::Recorded(Vec::new())
+                },
+            );
+        }
         let _lock = self.lock()?;
         let mut file = self.load()?;
         if snapshot_is_ended(&file.ended_sessions, &record) {
-            return Ok(None);
+            return Ok(SnapshotOutcome::Skipped);
         }
         let now = now_seconds();
         let target_tab = tab_identity(&record.surface_id);
@@ -183,19 +203,7 @@ impl AgentHookSessionStore {
         file.version = 1;
         file.sessions.insert(session_id, record);
         self.save(&file)?;
-        Ok(Some(superseded))
-    }
-
-    /// Whether `upsert_snapshot` would skip `record` (for dry runs).
-    pub(crate) fn snapshot_skips(&self, record: &AgentHookSessionRecord) -> Result<bool> {
-        let Some(session_id) = normalized(&record.session_id) else {
-            return Ok(false);
-        };
-        let record = AgentHookSessionRecord {
-            session_id,
-            ..record.clone()
-        };
-        Ok(snapshot_is_ended(&self.load()?.ended_sessions, &record))
+        Ok(SnapshotOutcome::Recorded(superseded))
     }
 
     #[cfg(test)]
@@ -249,29 +257,21 @@ impl AgentHookSessionStore {
         self.save(&file)
     }
 
-    /// Ends a session (Limux cleanup, a failed restore): it is not restored
-    /// again, with the older sessions it replaced in its terminal.
+    #[cfg(test)]
     pub(crate) fn remove(
         &self,
         session_id: &str,
         workspace_id: Option<&str>,
         surface_id: Option<&str>,
     ) -> Result<()> {
-        self.end_session(session_id, workspace_id, surface_id, false)
+        self.end(session_id, workspace_id, surface_id, false)
     }
 
-    /// Ends a session the user quit, as `remove`, and keeps it ended until it
+    /// Ends a session (Limux cleanup, a failed restore, the user quitting): it
+    /// is not restored again, with the older sessions it replaced in its
+    /// terminal. `user_exit`: the user quit it, so it stays ended until it
     /// starts again (see `update_from_hook`).
-    pub(crate) fn remove_user_exit(
-        &self,
-        session_id: &str,
-        workspace_id: Option<&str>,
-        surface_id: Option<&str>,
-    ) -> Result<()> {
-        self.end_session(session_id, workspace_id, surface_id, true)
-    }
-
-    fn end_session(
+    pub(crate) fn end(
         &self,
         session_id: &str,
         workspace_id: Option<&str>,
@@ -716,20 +716,25 @@ fn ended_entry(record: AgentHookSessionRecord, now: f64) -> EndedAgentHookSessio
 /// A snapshot must not bring back a session the user quit in that terminal, or
 /// one its own process already ended there (it may still name an earlier
 /// session in its launch environment while it exits).
-fn snapshot_is_ended(ended: &[EndedAgentHookSession], record: &AgentHookSessionRecord) -> bool {
-    let tab = tab_identity(&record.surface_id);
-    ended.iter().any(|entry| {
-        entry.session_id == record.session_id
-            && tab_identity(&entry.surface_id) == tab
-            && (entry.user_exit || (entry.pid.is_some() && entry.pid == record.pid))
+/// The tombstones of `session_id` in the terminal of `surface_id`.
+fn ended_in_tab<'a>(
+    ended: &'a [EndedAgentHookSession],
+    session_id: &'a str,
+    surface_id: &'a str,
+) -> impl Iterator<Item = &'a EndedAgentHookSession> {
+    let tab = tab_identity(surface_id);
+    ended.iter().filter(move |entry| {
+        entry.session_id == session_id && tab_identity(&entry.surface_id) == tab
     })
 }
 
+fn snapshot_is_ended(ended: &[EndedAgentHookSession], record: &AgentHookSessionRecord) -> bool {
+    ended_in_tab(ended, &record.session_id, &record.surface_id)
+        .any(|entry| entry.user_exit || (entry.pid.is_some() && entry.pid == record.pid))
+}
+
 fn exited_by_user(ended: &[EndedAgentHookSession], session_id: &str, surface_id: &str) -> bool {
-    let tab = tab_identity(surface_id);
-    ended.iter().any(|entry| {
-        entry.user_exit && entry.session_id == session_id && tab_identity(&entry.surface_id) == tab
-    })
+    ended_in_tab(ended, session_id, surface_id).any(|entry| entry.user_exit)
 }
 
 fn prune_ended_sessions(
@@ -1096,7 +1101,7 @@ mod tests {
         claude.update("claude", |_| claude_record.clone()).unwrap();
 
         claude
-            .remove_user_exit("claude", Some("workspace"), Some("2:tab"))
+            .end("claude", Some("workspace"), Some("2:tab"), true)
             .unwrap();
         let file = codex.load().unwrap();
         let live: Vec<&str> = file.sessions.keys().map(String::as_str).collect();
@@ -1124,7 +1129,7 @@ mod tests {
         let record = test_record("quit");
         store.update("quit", |_| record.clone()).unwrap();
         store
-            .remove_user_exit("quit", Some("workspace"), Some(&record.surface_id))
+            .end("quit", Some("workspace"), Some(&record.surface_id), true)
             .unwrap();
 
         // A hook delivered after the exit, then a snapshot that saw the
@@ -1132,7 +1137,10 @@ mod tests {
         store
             .update_from_hook("quit", false, |_| record.clone())
             .unwrap();
-        assert_eq!(store.upsert_snapshot(record.clone()).unwrap(), None);
+        assert_eq!(
+            store.upsert_snapshot(record.clone(), false).unwrap(),
+            SnapshotOutcome::Skipped
+        );
         // Limux cleaning the session up afterwards keeps it a user exit.
         store
             .remove("quit", Some("workspace"), Some(&record.surface_id))
@@ -1203,7 +1211,7 @@ mod tests {
         }
 
         claude
-            .remove_user_exit("B", Some("workspace"), Some("1:tab"))
+            .end("B", Some("workspace"), Some("1:tab"), true)
             .unwrap();
         assert!(claude.lookup("A").unwrap().is_none());
         let live: Vec<String> = codex.load().unwrap().sessions.into_keys().collect();
@@ -1232,7 +1240,7 @@ mod tests {
         store.update("shared", |_| record.clone()).unwrap();
 
         store
-            .remove_user_exit("shared", Some("workspace"), Some("2:tab-b"))
+            .end("shared", Some("workspace"), Some("2:tab-b"), true)
             .unwrap();
         let file = store.load().unwrap();
         assert_eq!(file.sessions["shared"].surface_id, "1:tab-a");
@@ -1254,18 +1262,30 @@ mod tests {
         store.update("A", |_| at("A", 10.0, 4000)).unwrap();
         store.update("B", |_| at("B", 20.0, 4000)).unwrap();
         store
-            .remove_user_exit("B", Some("workspace"), Some("1:tab"))
+            .end("B", Some("workspace"), Some("1:tab"), true)
             .unwrap();
 
         // While it exits, a snapshot still finds A in its launch environment.
         let late = at("A", 30.0, 4000);
-        assert!(store.snapshot_skips(&late).unwrap());
-        assert_eq!(store.upsert_snapshot(late).unwrap(), None);
+        assert_eq!(
+            store.upsert_snapshot(late.clone(), true).unwrap(),
+            SnapshotOutcome::Skipped
+        );
+        assert_eq!(
+            store.upsert_snapshot(late, false).unwrap(),
+            SnapshotOutcome::Skipped
+        );
         assert!(store.lookup("A").unwrap().is_none());
         // `claude --resume A` later runs in a new process: that one counts.
         let resumed = at("A", 40.0, 4100);
-        assert!(!store.snapshot_skips(&resumed).unwrap());
-        assert!(store.upsert_snapshot(resumed).unwrap().is_some());
+        assert_eq!(
+            store.upsert_snapshot(resumed.clone(), true).unwrap(),
+            SnapshotOutcome::Recorded(Vec::new())
+        );
+        assert!(matches!(
+            store.upsert_snapshot(resumed, false).unwrap(),
+            SnapshotOutcome::Recorded(_)
+        ));
         assert!(store.lookup("A").unwrap().is_some());
     }
 
@@ -1921,9 +1941,11 @@ mod tests {
         replacement.surface_id = "2:tab-a".to_string();
         replacement.pid = Some(600);
         let superseded = store
-            .upsert_snapshot(replacement)
-            .expect("upsert snapshot")
-            .expect("not ended by the user");
+            .upsert_snapshot(replacement, false)
+            .expect("upsert snapshot");
+        let SnapshotOutcome::Recorded(superseded) = superseded else {
+            panic!("not ended by the user");
+        };
         assert_eq!(superseded, vec!["old-conv".to_string()]);
 
         assert!(store.lookup("old-conv").expect("lookup old").is_none());

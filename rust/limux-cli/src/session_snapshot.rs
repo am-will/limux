@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "linux", test))]
 use crate::agent_hooks::{
     filter_allowed_environment, launch_record_from_process, now_seconds, tab_identity,
-    AgentHookSessionRecord, AgentHookSessionStore,
+    AgentHookSessionRecord, AgentHookSessionStore, SnapshotOutcome,
 };
 
 #[cfg(any(target_os = "linux", test))]
@@ -379,14 +379,9 @@ fn snapshot_from_probes(
             launch_command,
             updated_at: now_seconds(),
         };
-        let superseded = if !options.dry_run {
-            store.upsert_snapshot(record)?
-        } else if store.snapshot_skips(&record)? {
-            None
-        } else {
-            Some(Vec::new())
-        };
-        let Some(superseded) = superseded else {
+        let SnapshotOutcome::Recorded(superseded) =
+            store.upsert_snapshot(record, options.dry_run)?
+        else {
             skipped.push(SkippedProcess {
                 agent: candidate.kind.store_name().to_string(),
                 pid: candidate.probe.pid,

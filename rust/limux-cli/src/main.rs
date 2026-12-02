@@ -1474,11 +1474,8 @@ fn persist_agent_hook_session(
             let (workspace_id, surface_id) =
                 agent_hook_cleanup_scope(args, payload, limux_env_value);
             let (workspace_id, surface_id) = (workspace_id.as_deref(), surface_id.as_deref());
-            let result = if action == AgentHookPersistenceAction::UserExit {
-                store.remove_user_exit(&session_id, workspace_id, surface_id)
-            } else {
-                store.remove(&session_id, workspace_id, surface_id)
-            };
+            let user_exit = action == AgentHookPersistenceAction::UserExit;
+            let result = store.end(&session_id, workspace_id, surface_id, user_exit);
             if result.is_ok() {
                 write_agent_hook_debug(agent, event, "removed", || {
                     json!({
@@ -1579,10 +1576,17 @@ fn hook_runs_in_limux_terminal(
     args: &[String],
     env_value: impl Fn(&str) -> Option<String>,
 ) -> bool {
+    limux_surface_target(args, env_value).is_some_and(|surface| !surface.trim().is_empty())
+}
+
+/// The terminal Limux named for the hook: `--surface`, else its environment.
+fn limux_surface_target(
+    args: &[String],
+    env_value: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
     parse_opt(args, "--surface")
         .or_else(|| env_value("LIMUX_SURFACE_ID"))
         .or_else(|| env_value("LIMUX_TAB_ID"))
-        .is_some_and(|surface| !surface.trim().is_empty())
 }
 
 fn agent_hook_cleanup_scope(
@@ -1593,9 +1597,7 @@ fn agent_hook_cleanup_scope(
     let workspace = parse_opt(args, "--workspace")
         .or_else(|| env_value("LIMUX_WORKSPACE_ID"))
         .or_else(|| hook_str(payload, &["workspace_id"]).map(str::to_string));
-    let surface = parse_opt(args, "--surface")
-        .or_else(|| env_value("LIMUX_SURFACE_ID"))
-        .or_else(|| env_value("LIMUX_TAB_ID"))
+    let surface = limux_surface_target(args, &env_value)
         .or_else(|| hook_str(payload, &["surface_id", "tab_id"]).map(str::to_string));
     (workspace, surface)
 }
