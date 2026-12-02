@@ -371,7 +371,7 @@ fn snapshot_from_probes(
         );
 
         let superseded = if options.dry_run {
-            Vec::new()
+            Some(Vec::new())
         } else {
             store.upsert_snapshot(AgentHookSessionRecord {
                 session_id: session_id.clone(),
@@ -382,6 +382,17 @@ fn snapshot_from_probes(
                 launch_command,
                 updated_at: now_seconds(),
             })?
+        };
+        let Some(superseded) = superseded else {
+            skipped.push(SkippedProcess {
+                agent: candidate.kind.store_name().to_string(),
+                pid: candidate.probe.pid,
+                workspace_id: candidate.workspace_id,
+                surface_id: candidate.surface_id,
+                cwd: candidate.probe.cwd,
+                reason: "ended_by_user".to_string(),
+            });
+            continue;
         };
 
         captured.push(SnapshottedSession {

@@ -1457,6 +1457,19 @@ fn persist_agent_hook_session(
 
     let store = agent_hooks::AgentHookSessionStore::new(agent);
     match agent_hook_persistence_action(event, payload) {
+        AgentHookPersistenceAction::UserExit
+            if !hook_runs_in_limux_terminal(args, limux_env_value) =>
+        {
+            // The same conversation quit outside Limux: its Limux terminal
+            // keeps it.
+            write_agent_hook_debug(agent, event, "skip_missing_limux_target", || {
+                json!({
+                    "session_id": session_id,
+                    "payload_keys": payload_keys(payload),
+                })
+            });
+            return Ok(());
+        }
         action @ (AgentHookPersistenceAction::Remove | AgentHookPersistenceAction::UserExit) => {
             let (workspace_id, surface_id) =
                 agent_hook_cleanup_scope(args, payload, limux_env_value);
@@ -1558,6 +1571,18 @@ fn persist_agent_hook_session(
         });
     }
     result
+}
+
+/// The hook runs in a Limux terminal: Limux set its target in the agent's
+/// environment, or passed it on the command line.
+fn hook_runs_in_limux_terminal(
+    args: &[String],
+    env_value: impl Fn(&str) -> Option<String>,
+) -> bool {
+    parse_opt(args, "--surface")
+        .or_else(|| env_value("LIMUX_SURFACE_ID"))
+        .or_else(|| env_value("LIMUX_TAB_ID"))
+        .is_some_and(|surface| !surface.trim().is_empty())
 }
 
 fn agent_hook_cleanup_scope(
@@ -5654,6 +5679,22 @@ mod cli_arg_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn user_exit_ends_a_session_only_from_a_limux_terminal() {
+        let none = |_: &str| None;
+        assert!(!hook_runs_in_limux_terminal(&[], none));
+        assert!(!hook_runs_in_limux_terminal(&[], |_: &str| Some(
+            " ".to_string()
+        )));
+        assert!(hook_runs_in_limux_terminal(
+            &["--surface".to_string(), "2:tab".to_string()],
+            none
+        ));
+        assert!(hook_runs_in_limux_terminal(&[], |key: &str| {
+            (key == "LIMUX_TAB_ID").then(|| "tab".to_string())
+        }));
     }
 
     #[test]

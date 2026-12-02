@@ -122,19 +122,21 @@ impl AgentHookSessionStore {
         Ok(best.map(|record| record.session_id.clone()))
     }
 
+    /// Records a session a snapshot found running. Returns the sessions it
+    /// replaced in that terminal, or `None` when the user quit it there.
     pub(crate) fn upsert_snapshot(
         &self,
         mut record: AgentHookSessionRecord,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Option<Vec<String>>> {
         let Some(session_id) = normalized(&record.session_id) else {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
         record.session_id = session_id.clone();
         let _lock = self.lock()?;
         let mut file = self.load()?;
         // The snapshot saw the process just before the user quit it.
         if exited_by_user(&file.ended_sessions, &session_id, &record.surface_id) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let mut superseded = Vec::new();
         let target_tab = tab_identity(&record.surface_id);
@@ -160,7 +162,7 @@ impl AgentHookSessionStore {
         file.version = 1;
         file.sessions.insert(session_id, record);
         self.save(&file)?;
-        Ok(superseded)
+        Ok(Some(superseded))
     }
 
     #[cfg(test)]
@@ -573,10 +575,13 @@ fn collect_layout_value_references(
 }
 
 /// Tombstones `entry`, replacing an older tombstone of that session in the same tab.
-fn mark_ended(ended: &mut Vec<EndedAgentHookSession>, entry: EndedAgentHookSession) {
+/// A user exit stays one when Limux cleans the session up afterwards.
+fn mark_ended(ended: &mut Vec<EndedAgentHookSession>, mut entry: EndedAgentHookSession) {
     let tab = tab_identity(&entry.surface_id);
     ended.retain(|other| {
-        other.session_id != entry.session_id || tab_identity(&other.surface_id) != tab
+        let same = other.session_id == entry.session_id && tab_identity(&other.surface_id) == tab;
+        entry.user_exit |= same && other.user_exit;
+        !same
     });
     ended.push(entry);
 }
@@ -1017,10 +1022,14 @@ mod tests {
         store
             .update_from_hook("quit", false, |_| record.clone())
             .unwrap();
-        assert_eq!(
-            store.upsert_snapshot(record.clone()).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(store.upsert_snapshot(record.clone()).unwrap(), None);
+        // Limux cleaning the session up afterwards keeps it a user exit.
+        store
+            .remove("quit", Some("workspace"), Some(&record.surface_id))
+            .unwrap();
+        store
+            .update_from_hook("quit", false, |_| record.clone())
+            .unwrap();
         assert!(store.lookup("quit").unwrap().is_none());
         assert!(store.load().unwrap().ended_sessions[0].user_exit);
 
@@ -1691,7 +1700,10 @@ mod tests {
         replacement.workspace_id = "ws-1".to_string();
         replacement.surface_id = "2:tab-a".to_string();
         replacement.pid = Some(600);
-        let superseded = store.upsert_snapshot(replacement).expect("upsert snapshot");
+        let superseded = store
+            .upsert_snapshot(replacement)
+            .expect("upsert snapshot")
+            .expect("not ended by the user");
         assert_eq!(superseded, vec!["old-conv".to_string()]);
 
         assert!(store.lookup("old-conv").expect("lookup old").is_none());
