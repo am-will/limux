@@ -513,22 +513,12 @@ struct HookSessionFile {
     sessions: BTreeMap<String, HookSessionRecord>,
     #[serde(default)]
     ended_sessions: Vec<EndedHookSession>,
-    #[serde(default)]
-    pending_sweeps: Vec<PendingSweep>,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct EndedHookSession {
     session_id: String,
     surface_id: String,
-}
-
-/// A session ended in terminal `tab`, but the CLI could not yet end the older
-/// sessions other agents recorded there (last seen by `up_to`).
-#[derive(Clone, Debug, serde::Deserialize)]
-struct PendingSweep {
-    tab: String,
-    up_to: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -548,19 +538,15 @@ impl RestorableAgentIndex {
 
     pub fn load_from_dir(dir: &Path) -> Self {
         let mut index = Self::default();
-        let files: Vec<(RestorableAgentKind, HookSessionFile)> = RestorableAgentKind::ALL
-            .into_iter()
-            .filter_map(|kind| {
-                let raw = fs::read_to_string(dir.join(kind.hook_session_file_name())).ok()?;
-                Some((kind, serde_json::from_str(&raw).ok()?))
-            })
-            .collect();
-        let pending_sweeps: Vec<&PendingSweep> = files
-            .iter()
-            .flat_map(|(_, file)| &file.pending_sweeps)
-            .collect();
-        for (kind, file) in files.iter().map(|(kind, file)| (*kind, file)) {
-            for record in &file.ended_sessions {
+        for kind in RestorableAgentKind::ALL {
+            let path = dir.join(kind.hook_session_file_name());
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(file) = serde_json::from_str::<HookSessionFile>(&raw) else {
+                continue;
+            };
+            for record in file.ended_sessions {
                 let session_id = record.session_id.trim();
                 let tab_id = surface_tab_id(record.surface_id.trim());
                 index
@@ -577,12 +563,7 @@ impl RestorableAgentIndex {
                 let Some(surface_id) = normalized_str(&record.surface_id) else {
                     continue;
                 };
-                let tab_id = surface_tab_id(&surface_id);
-                if index.session_ended(kind, &session_id, tab_id)
-                    || pending_sweeps
-                        .iter()
-                        .any(|sweep| sweep.tab == tab_id && record.updated_at <= sweep.up_to)
-                {
+                if index.session_ended(kind, &session_id, surface_tab_id(&surface_id)) {
                     continue;
                 }
                 let key = (workspace_id, surface_id);
@@ -1674,62 +1655,6 @@ mod tests {
             }
             other => panic!("expected terminal tab, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn pending_sweep_skips_older_sessions_of_other_agents_in_that_tab() {
-        let dir = tempdir().unwrap();
-        let record = |session_id: &str, surface_id: &str, updated_at: f64| {
-            serde_json::json!({
-                "session_id": session_id, "workspace_id": "ws",
-                "surface_id": surface_id, "updated_at": updated_at
-            })
-        };
-        fs::write(
-            dir.path().join("claude-hook-sessions.json"),
-            serde_json::json!({
-                "version": 1,
-                "sessions": {},
-                "pending_sweeps": [{"tab": "tab-a", "up_to": 20.0}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("codex-hook-sessions.json"),
-            serde_json::json!({
-                "version": 1,
-                "sessions": {
-                    "older": record("older", "1:tab-a", 10.0),
-                    "newer": record("newer", "2:tab-b", 10.0),
-                    "resumed": record("resumed", "3:tab-c", 30.0)
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("gemini-hook-sessions.json"),
-            serde_json::json!({
-                "version": 1,
-                "sessions": {"later": record("later", "4:tab-a", 30.0)}
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let index = RestorableAgentIndex::load_from_dir(dir.path());
-        let session = |pane: u32, tab: &str| {
-            index
-                .agent_for_surface("ws", Some(pane), tab)
-                .map(|agent| agent.session_id)
-        };
-        // Without the sweep, pane 1 would restore "older"; the tab now
-        // resolves to the session that started there after the sweep.
-        assert_eq!(session(1, "tab-a").as_deref(), Some("later"));
-        assert_eq!(session(2, "tab-b").as_deref(), Some("newer"));
-        assert_eq!(session(3, "tab-c").as_deref(), Some("resumed"));
-        assert_eq!(session(4, "tab-a").as_deref(), Some("later"));
     }
 
     #[test]

@@ -370,18 +370,21 @@ fn snapshot_from_probes(
             Some(&proc_env),
         );
 
-        let superseded = if options.dry_run {
-            Some(Vec::new())
+        let record = AgentHookSessionRecord {
+            session_id: session_id.clone(),
+            workspace_id: candidate.workspace_id.clone(),
+            surface_id: candidate.surface_id.clone(),
+            cwd: candidate.probe.cwd.clone(),
+            pid: Some(candidate.probe.pid),
+            launch_command,
+            updated_at: now_seconds(),
+        };
+        let superseded = if !options.dry_run {
+            store.upsert_snapshot(record)?
+        } else if store.snapshot_skips(&record)? {
+            None
         } else {
-            store.upsert_snapshot(AgentHookSessionRecord {
-                session_id: session_id.clone(),
-                workspace_id: candidate.workspace_id.clone(),
-                surface_id: candidate.surface_id.clone(),
-                cwd: candidate.probe.cwd.clone(),
-                pid: Some(candidate.probe.pid),
-                launch_command,
-                updated_at: now_seconds(),
-            })?
+            Some(Vec::new())
         };
         let Some(superseded) = superseded else {
             skipped.push(SkippedProcess {
@@ -390,7 +393,7 @@ fn snapshot_from_probes(
                 workspace_id: candidate.workspace_id,
                 surface_id: candidate.surface_id,
                 cwd: candidate.probe.cwd,
-                reason: "ended_by_user".to_string(),
+                reason: "ended".to_string(),
             });
             continue;
         };
