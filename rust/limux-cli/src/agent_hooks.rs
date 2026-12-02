@@ -48,6 +48,10 @@ struct EndedAgentHookSession {
     workspace_id: String,
     surface_id: String,
     updated_at: f64,
+    /// The user quit this session (/exit, /logout): only a new `SessionStart`
+    /// of it brings it back, not a late hook or a process snapshot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    user_exit: bool,
 }
 
 pub(crate) struct AgentHookSessionStore {
@@ -128,6 +132,10 @@ impl AgentHookSessionStore {
         record.session_id = session_id.clone();
         let _lock = self.lock()?;
         let mut file = self.load()?;
+        // The snapshot saw the process just before the user quit it.
+        if exited_by_user(&file.ended_sessions, &session_id, &record.surface_id) {
+            return Ok(Vec::new());
+        }
         let mut superseded = Vec::new();
         let target_tab = tab_identity(&record.surface_id);
         file.sessions.retain(|key, existing| {
@@ -155,9 +163,22 @@ impl AgentHookSessionStore {
         Ok(superseded)
     }
 
+    #[cfg(test)]
     pub(crate) fn update(
         &self,
         session_id: &str,
+        update: impl FnOnce(Option<&AgentHookSessionRecord>) -> AgentHookSessionRecord,
+    ) -> Result<()> {
+        self.update_from_hook(session_id, true, update)
+    }
+
+    /// Records a hook of a running session. Only `starts_session` (its
+    /// `SessionStart`) brings back a session the user quit in that terminal; a
+    /// hook arriving after the quit leaves it ended.
+    pub(crate) fn update_from_hook(
+        &self,
+        session_id: &str,
+        starts_session: bool,
         update: impl FnOnce(Option<&AgentHookSessionRecord>) -> AgentHookSessionRecord,
     ) -> Result<()> {
         let Some(session_id) = normalized(session_id) else {
@@ -166,6 +187,10 @@ impl AgentHookSessionStore {
         let _lock = self.lock()?;
         let mut file = self.load()?;
         let record = update(file.sessions.get(&session_id));
+        if !starts_session && exited_by_user(&file.ended_sessions, &session_id, &record.surface_id)
+        {
+            return Ok(());
+        }
         let ended_before = file.ended_sessions.len();
         file.ended_sessions.retain(|ended| {
             ended.session_id != session_id
@@ -189,76 +214,132 @@ impl AgentHookSessionStore {
         self.save(&file)
     }
 
+    /// Ends a session (Limux cleanup, a failed restore): it is not restored
+    /// again, with the older sessions it replaced in its terminal.
     pub(crate) fn remove(
         &self,
         session_id: &str,
         workspace_id: Option<&str>,
         surface_id: Option<&str>,
     ) -> Result<()> {
+        self.end_session(session_id, workspace_id, surface_id, false)
+    }
+
+    /// Ends a session the user quit, as `remove`, and keeps it ended until it
+    /// starts again (see `update_from_hook`).
+    pub(crate) fn remove_user_exit(
+        &self,
+        session_id: &str,
+        workspace_id: Option<&str>,
+        surface_id: Option<&str>,
+    ) -> Result<()> {
+        self.end_session(session_id, workspace_id, surface_id, true)
+    }
+
+    fn end_session(
+        &self,
+        session_id: &str,
+        workspace_id: Option<&str>,
+        surface_id: Option<&str>,
+        user_exit: bool,
+    ) -> Result<()> {
         let Some(session_id) = normalized(session_id) else {
             return Ok(());
         };
-        let _lock = self.lock()?;
-        let mut file = self.load()?;
-        let removed = file.sessions.remove(&session_id);
         let now = now_seconds();
-        let surface_id = surface_id.and_then(normalized).or_else(|| {
-            removed
-                .as_ref()
-                .and_then(|record| normalized(&record.surface_id))
-        });
-        if let (Some(removed), Some(surface_id)) = (&removed, &surface_id) {
+        let replaced_up_to = {
+            let _lock = self.lock()?;
+            let mut file = self.load()?;
+            let removed = file.sessions.remove(&session_id);
+            let surface_id = surface_id.and_then(normalized).or_else(|| {
+                removed
+                    .as_ref()
+                    .and_then(|record| normalized(&record.surface_id))
+            });
             // An older session that ran in this terminal (before /clear, a
             // crash) was replaced by this one: it ends here too, or the next
             // start would restore it in place of the one that just ended.
-            let target_tab = tab_identity(surface_id);
-            let replaced: Vec<AgentHookSessionRecord> = file
-                .sessions
-                .values()
-                .filter(|record| {
-                    !target_tab.is_empty()
-                        && tab_identity(&record.surface_id) == target_tab
-                        && record.updated_at <= removed.updated_at
-                })
-                .cloned()
-                .collect();
-            for record in replaced {
-                file.sessions.remove(&record.session_id);
-                file.ended_sessions.retain(|ended| {
-                    ended.session_id != record.session_id
-                        || tab_identity(&ended.surface_id) != target_tab
-                });
-                file.ended_sessions.push(EndedAgentHookSession {
-                    session_id: record.session_id,
-                    workspace_id: record.workspace_id,
-                    surface_id: record.surface_id,
-                    updated_at: now,
-                });
+            let replaced_up_to =
+                removed
+                    .as_ref()
+                    .zip(surface_id.as_deref())
+                    .map(|(removed, surface_id)| {
+                        (tab_identity(surface_id).to_owned(), removed.updated_at)
+                    });
+            if let Some((tab, up_to)) = &replaced_up_to {
+                end_replaced_sessions(&mut file, tab, *up_to, now);
+            }
+            if let Some(surface_id) = surface_id {
+                mark_ended(
+                    &mut file.ended_sessions,
+                    EndedAgentHookSession {
+                        session_id,
+                        workspace_id: workspace_id
+                            .and_then(normalized)
+                            .or_else(|| {
+                                removed
+                                    .as_ref()
+                                    .and_then(|record| normalized(&record.workspace_id))
+                            })
+                            .unwrap_or_default(),
+                        surface_id,
+                        updated_at: now,
+                        user_exit,
+                    },
+                );
+            }
+            prune_ended_sessions(&mut file.ended_sessions, now, || {
+                SessionReferences::load(&self.session_dir)
+            });
+            self.save(&file)?;
+            replaced_up_to
+        };
+        // Restore picks the newest session of a terminal across all agents, so
+        // another agent's older session there must end too. One lock at a time.
+        let Some((tab, up_to)) = replaced_up_to else {
+            return Ok(());
+        };
+        let mut first_error = None;
+        for sibling in self.sibling_stores() {
+            if let Err(error) = sibling.end_replaced_sessions(&tab, up_to, now) {
+                first_error.get_or_insert(error);
             }
         }
-        if let Some(surface_id) = surface_id {
-            file.ended_sessions.retain(|ended| {
-                ended.session_id != session_id
-                    || tab_identity(&ended.surface_id) != tab_identity(&surface_id)
-            });
-            file.ended_sessions.push(EndedAgentHookSession {
-                session_id,
-                workspace_id: workspace_id
-                    .and_then(normalized)
-                    .or_else(|| {
-                        removed
-                            .as_ref()
-                            .and_then(|record| normalized(&record.workspace_id))
-                    })
-                    .unwrap_or_default(),
-                surface_id,
-                updated_at: now,
-            });
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn end_replaced_sessions(&self, tab: &str, up_to: f64, now: f64) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut file = self.load()?;
+        if !end_replaced_sessions(&mut file, tab, up_to, now) {
+            return Ok(());
         }
         prune_ended_sessions(&mut file.ended_sessions, now, || {
             SessionReferences::load(&self.session_dir)
         });
         self.save(&file)
+    }
+
+    /// The other agents' stores in this store's directory.
+    fn sibling_stores(&self) -> Vec<Self> {
+        let Some(Ok(entries)) = self.path.parent().map(fs::read_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path != &self.path
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-hook-sessions.json"))
+            })
+            .map(|path| Self {
+                path,
+                session_dir: self.session_dir.clone(),
+            })
+            .collect()
     }
 
     fn lock(&self) -> Result<File> {
@@ -489,6 +570,51 @@ fn collect_layout_value_references(
         }
         _ => Err(()),
     }
+}
+
+/// Tombstones `entry`, replacing an older tombstone of that session in the same tab.
+fn mark_ended(ended: &mut Vec<EndedAgentHookSession>, entry: EndedAgentHookSession) {
+    let tab = tab_identity(&entry.surface_id);
+    ended.retain(|other| {
+        other.session_id != entry.session_id || tab_identity(&other.surface_id) != tab
+    });
+    ended.push(entry);
+}
+
+/// Ends the sessions of terminal `tab` last seen no later than `up_to`.
+/// Returns whether any ended.
+fn end_replaced_sessions(file: &mut AgentHookSessionFile, tab: &str, up_to: f64, now: f64) -> bool {
+    if tab.is_empty() {
+        return false;
+    }
+    let replaced: Vec<String> = file
+        .sessions
+        .iter()
+        .filter(|(_, record)| tab_identity(&record.surface_id) == tab && record.updated_at <= up_to)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in &replaced {
+        if let Some(record) = file.sessions.remove(key) {
+            mark_ended(
+                &mut file.ended_sessions,
+                EndedAgentHookSession {
+                    session_id: record.session_id,
+                    workspace_id: record.workspace_id,
+                    surface_id: record.surface_id,
+                    updated_at: now,
+                    user_exit: false,
+                },
+            );
+        }
+    }
+    !replaced.is_empty()
+}
+
+fn exited_by_user(ended: &[EndedAgentHookSession], session_id: &str, surface_id: &str) -> bool {
+    let tab = tab_identity(surface_id);
+    ended.iter().any(|entry| {
+        entry.user_exit && entry.session_id == session_id && tab_identity(&entry.surface_id) == tab
+    })
 }
 
 fn prune_ended_sessions(
@@ -832,6 +958,95 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_session_ends_older_sessions_of_other_agents_in_that_terminal() {
+        let dir = tempdir().unwrap();
+        let claude = AgentHookSessionStore::new_for_dir("claude", dir.path());
+        let codex = AgentHookSessionStore::new_for_dir("codex", dir.path());
+        let at = |session_id: &str, surface_id: &str, updated_at: f64| AgentHookSessionRecord {
+            surface_id: surface_id.to_string(),
+            updated_at,
+            ..test_record(session_id)
+        };
+        // Codex ran in the tab, then Claude. Codex also runs in another tab,
+        // and started again in this one after Claude (not Claude's to end).
+        for record in [
+            at("codex-old", "1:tab", 10.0),
+            at("codex-other", "1:other", 5.0),
+        ] {
+            codex
+                .update(&record.session_id, |_| record.clone())
+                .unwrap();
+        }
+        let claude_record = at("claude", "2:tab", 20.0);
+        claude.update("claude", |_| claude_record.clone()).unwrap();
+
+        claude
+            .remove_user_exit("claude", Some("workspace"), Some("2:tab"))
+            .unwrap();
+        let file = codex.load().unwrap();
+        let live: Vec<&str> = file.sessions.keys().map(String::as_str).collect();
+        assert_eq!(live, ["codex-other"]);
+        assert_eq!(file.ended_sessions.len(), 1);
+        assert_eq!(file.ended_sessions[0].session_id, "codex-old");
+        assert!(!file.ended_sessions[0].user_exit);
+
+        let codex_newer = at("codex-newer", "1:tab", 40.0);
+        codex
+            .update("codex-newer", |_| codex_newer.clone())
+            .unwrap();
+        let claude_again = at("claude-again", "1:tab", 30.0);
+        claude
+            .update("claude-again", |_| claude_again.clone())
+            .unwrap();
+        claude.remove("claude-again", None, None).unwrap();
+        assert!(codex.lookup("codex-newer").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_session_the_user_quit_stays_ended_until_it_starts_again() {
+        let dir = tempdir().unwrap();
+        let store = AgentHookSessionStore::new_for_dir("claude", dir.path());
+        let record = test_record("quit");
+        store.update("quit", |_| record.clone()).unwrap();
+        store
+            .remove_user_exit("quit", Some("workspace"), Some(&record.surface_id))
+            .unwrap();
+
+        // A hook delivered after the exit, then a snapshot that saw the
+        // process just before it ended: neither brings it back.
+        store
+            .update_from_hook("quit", false, |_| record.clone())
+            .unwrap();
+        assert_eq!(
+            store.upsert_snapshot(record.clone()).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(store.lookup("quit").unwrap().is_none());
+        assert!(store.load().unwrap().ended_sessions[0].user_exit);
+
+        // Resumed in another tab, or started again here: restorable again.
+        let elsewhere = AgentHookSessionRecord {
+            surface_id: "9:elsewhere".to_string(),
+            ..record.clone()
+        };
+        store
+            .update_from_hook("quit", false, |_| elsewhere.clone())
+            .unwrap();
+        assert!(store.lookup("quit").unwrap().is_some());
+        store.remove("quit", None, Some("9:elsewhere")).unwrap();
+        store
+            .update_from_hook("quit", true, |_| record.clone())
+            .unwrap();
+        assert!(store.lookup("quit").unwrap().is_some());
+        assert!(store
+            .load()
+            .unwrap()
+            .ended_sessions
+            .iter()
+            .all(|ended| { ended.surface_id != record.surface_id }));
+    }
+
+    #[test]
     fn ended_sessions_are_bounded_to_recent_entries() {
         let dir = tempdir().unwrap();
         let store = AgentHookSessionStore::new_for_dir("codex", dir.path());
@@ -863,6 +1078,7 @@ mod tests {
                     workspace_id: "workspace".to_string(),
                     surface_id: format!("1:tab-{index}"),
                     updated_at,
+                    user_exit: false,
                 })
                 .collect();
             let mut loaded = false;
@@ -936,18 +1152,21 @@ mod tests {
                     workspace_id: "ws".to_string(),
                     surface_id: "1:tab-open".to_string(),
                     updated_at: 10.0,
+                    user_exit: false,
                 },
                 EndedAgentHookSession {
                     session_id: "sess-persisted".to_string(),
                     workspace_id: "ws".to_string(),
                     surface_id: "2:closed-tab".to_string(),
                     updated_at: 10.0,
+                    user_exit: false,
                 },
                 EndedAgentHookSession {
                     session_id: "sess-stale-unreferenced".to_string(),
                     workspace_id: "ws".to_string(),
                     surface_id: "3:tab-closed".to_string(),
                     updated_at: 10.0,
+                    user_exit: false,
                 },
             ],
         };
@@ -1009,6 +1228,7 @@ mod tests {
                     workspace_id: "ws".to_string(),
                     surface_id: "1:tab-keep".to_string(),
                     updated_at: 10.0,
+                    user_exit: false,
                 }],
             })
             .unwrap();

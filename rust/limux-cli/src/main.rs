@@ -1387,6 +1387,7 @@ enum AgentHookPersistenceAction {
     Upsert,
     Preserve,
     Remove,
+    UserExit,
 }
 
 fn agent_hook_persistence_action(event: &str, payload: &Value) -> AgentHookPersistenceAction {
@@ -1395,13 +1396,10 @@ fn agent_hook_persistence_action(event: &str, payload: &Value) -> AgentHookPersi
         // The user quit the agent or logged out: don't bring it back on the
         // next start. Every other end (Limux closing and signalling it, a
         // crash) keeps it restorable.
-        "SessionEnd" | "session-end" => {
-            if session_end_is_user_exit(payload) {
-                AgentHookPersistenceAction::Remove
-            } else {
-                AgentHookPersistenceAction::Preserve
-            }
+        "SessionEnd" | "session-end" if session_end_is_user_exit(payload) => {
+            AgentHookPersistenceAction::UserExit
         }
+        "SessionEnd" | "session-end" => AgentHookPersistenceAction::Preserve,
         _ => AgentHookPersistenceAction::Upsert,
     }
 }
@@ -1459,10 +1457,15 @@ fn persist_agent_hook_session(
 
     let store = agent_hooks::AgentHookSessionStore::new(agent);
     match agent_hook_persistence_action(event, payload) {
-        AgentHookPersistenceAction::Remove => {
+        action @ (AgentHookPersistenceAction::Remove | AgentHookPersistenceAction::UserExit) => {
             let (workspace_id, surface_id) =
                 agent_hook_cleanup_scope(args, payload, limux_env_value);
-            let result = store.remove(&session_id, workspace_id.as_deref(), surface_id.as_deref());
+            let (workspace_id, surface_id) = (workspace_id.as_deref(), surface_id.as_deref());
+            let result = if action == AgentHookPersistenceAction::UserExit {
+                store.remove_user_exit(&session_id, workspace_id, surface_id)
+            } else {
+                store.remove(&session_id, workspace_id, surface_id)
+            };
             if result.is_ok() {
                 write_agent_hook_debug(agent, event, "removed", || {
                     json!({
@@ -1519,7 +1522,8 @@ fn persist_agent_hook_session(
     let proc_cwd = ancestor_pid.and_then(proc_cwd_path);
     let proc_env = ancestor_pid.and_then(proc_allowed_environment);
 
-    let result = store.update(&session_id, |existing| {
+    let starts_session = matches!(event, "SessionStart" | "session-start");
+    let result = store.update_from_hook(&session_id, starts_session, |existing| {
         let cwd = hook_cwd(payload)
             .or_else(|| proc_cwd.clone())
             .or_else(|| existing.and_then(|record| record.cwd.clone()));
@@ -5645,7 +5649,7 @@ mod cli_arg_tests {
             for event in ["SessionEnd", "session-end"] {
                 assert_eq!(
                     agent_hook_persistence_action(event, &payload),
-                    AgentHookPersistenceAction::Remove,
+                    AgentHookPersistenceAction::UserExit,
                     "{event} {reason}"
                 );
             }
