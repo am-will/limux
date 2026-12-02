@@ -18,6 +18,7 @@ const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const STORE_LOCK_RETRY: Duration = Duration::from_millis(10);
 const MAX_ENDED_SESSIONS: usize = 256;
 const ENDED_SESSION_RETENTION_SECS: f64 = 30.0 * 86_400.0;
+const MAX_PENDING_SWEEPS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AgentHookSessionRecord {
@@ -40,6 +41,22 @@ struct AgentHookSessionFile {
     sessions: BTreeMap<String, AgentHookSessionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ended_sessions: Vec<EndedAgentHookSession>,
+    /// Sweeps of other agents' stores that could not take their lock yet.
+    /// Retried on this store's next hook; the host applies them on restore.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_sweeps: Vec<ReplacedSessionsSweep>,
+}
+
+/// Ends the sessions a terminal ran before one that ended: the same tab, last
+/// seen no later than `up_to`, unless another process still runs them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ReplacedSessionsSweep {
+    tab: String,
+    up_to: f64,
+    /// The process of the session that ended: its older sessions end even
+    /// though it is still running while its `SessionEnd` hook runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,25 +155,32 @@ impl AgentHookSessionStore {
         if exited_by_user(&file.ended_sessions, &session_id, &record.surface_id) {
             return Ok(None);
         }
-        let mut superseded = Vec::new();
+        let now = now_seconds();
         let target_tab = tab_identity(&record.surface_id);
-        file.sessions.retain(|key, existing| {
-            let same_surface = existing.workspace_id == record.workspace_id
-                && (existing.surface_id == record.surface_id
-                    || (!target_tab.is_empty()
-                        && tab_identity(&existing.surface_id) == target_tab));
-            if same_surface && key != &session_id {
-                superseded.push(key.clone());
-                false
-            } else {
-                true
+        let superseded: Vec<String> = file
+            .sessions
+            .iter()
+            .filter(|(key, existing)| {
+                *key != &session_id
+                    && existing.workspace_id == record.workspace_id
+                    && (existing.surface_id == record.surface_id
+                        || (!target_tab.is_empty()
+                            && tab_identity(&existing.surface_id) == target_tab))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        // Tombstone them, so a saved layout that still names one doesn't
+        // restore it when this session ends later.
+        for key in &superseded {
+            if let Some(old) = file.sessions.remove(key) {
+                mark_ended(&mut file.ended_sessions, ended_entry(old, now));
             }
-        });
+        }
         file.ended_sessions.retain(|ended| {
             ended.session_id != session_id
                 || tab_identity(&ended.surface_id) != tab_identity(&record.surface_id)
         });
-        prune_ended_sessions(&mut file.ended_sessions, now_seconds(), || {
+        prune_ended_sessions(&mut file.ended_sessions, now, || {
             SessionReferences::load(&self.session_dir)
         });
         file.version = 1;
@@ -186,6 +210,7 @@ impl AgentHookSessionStore {
         let Some(session_id) = normalized(session_id) else {
             return Ok(());
         };
+        self.retry_pending_sweeps();
         let _lock = self.lock()?;
         let mut file = self.load()?;
         let record = update(file.sessions.get(&session_id));
@@ -248,8 +273,9 @@ impl AgentHookSessionStore {
         let Some(session_id) = normalized(session_id) else {
             return Ok(());
         };
+        self.retry_pending_sweeps();
         let now = now_seconds();
-        let replaced_up_to = {
+        let sweep = {
             let _lock = self.lock()?;
             let mut file = self.load()?;
             let removed = file.sessions.remove(&session_id);
@@ -261,15 +287,16 @@ impl AgentHookSessionStore {
             // An older session that ran in this terminal (before /clear, a
             // crash) was replaced by this one: it ends here too, or the next
             // start would restore it in place of the one that just ended.
-            let replaced_up_to =
-                removed
-                    .as_ref()
-                    .zip(surface_id.as_deref())
-                    .map(|(removed, surface_id)| {
-                        (tab_identity(surface_id).to_owned(), removed.updated_at)
-                    });
-            if let Some((tab, up_to)) = &replaced_up_to {
-                end_replaced_sessions(&mut file, tab, *up_to, now);
+            let sweep = removed
+                .as_ref()
+                .zip(surface_id.as_deref())
+                .map(|(removed, surface_id)| ReplacedSessionsSweep {
+                    tab: tab_identity(surface_id).to_owned(),
+                    up_to: removed.updated_at,
+                    pid: removed.pid,
+                });
+            if let Some(sweep) = &sweep {
+                end_replaced_sessions(&mut file, sweep, now);
             }
             if let Some(surface_id) = surface_id {
                 mark_ended(
@@ -294,26 +321,68 @@ impl AgentHookSessionStore {
                 SessionReferences::load(&self.session_dir)
             });
             self.save(&file)?;
-            replaced_up_to
+            sweep
         };
         // Restore picks the newest session of a terminal across all agents, so
-        // another agent's older session there must end too. One lock at a time.
-        let Some((tab, up_to)) = replaced_up_to else {
+        // another agent's older session there must end too. One lock at a
+        // time; a store that stays locked gets the sweep later.
+        let Some(sweep) = sweep else {
             return Ok(());
         };
-        let mut first_error = None;
-        for sibling in self.sibling_stores() {
-            if let Err(error) = sibling.end_replaced_sessions(&tab, up_to, now) {
-                first_error.get_or_insert(error);
-            }
+        if self.sweep_sibling_stores(&sweep, now) {
+            return Ok(());
         }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    fn end_replaced_sessions(&self, tab: &str, up_to: f64, now: f64) -> Result<()> {
         let _lock = self.lock()?;
         let mut file = self.load()?;
-        if !end_replaced_sessions(&mut file, tab, up_to, now) {
+        file.pending_sweeps.push(sweep);
+        if file.pending_sweeps.len() > MAX_PENDING_SWEEPS {
+            let excess = file.pending_sweeps.len() - MAX_PENDING_SWEEPS;
+            file.pending_sweeps.drain(..excess);
+        }
+        self.save(&file)
+    }
+
+    /// Applies `sweep` to every other agent's store. Returns whether all of
+    /// them took it.
+    fn sweep_sibling_stores(&self, sweep: &ReplacedSessionsSweep, now: f64) -> bool {
+        let mut all = true;
+        for sibling in self.sibling_stores() {
+            all &= sibling.end_replaced_sessions(sweep, now).is_ok();
+        }
+        all
+    }
+
+    /// Best effort: a sweep still pending stays for the next hook.
+    fn retry_pending_sweeps(&self) {
+        let Ok(file) = self.load() else {
+            return;
+        };
+        if file.pending_sweeps.is_empty() {
+            return;
+        }
+        let now = now_seconds();
+        let done: Vec<ReplacedSessionsSweep> = file
+            .pending_sweeps
+            .into_iter()
+            .filter(|sweep| self.sweep_sibling_stores(sweep, now))
+            .collect();
+        if done.is_empty() {
+            return;
+        }
+        let Ok(_lock) = self.lock() else {
+            return;
+        };
+        let Ok(mut file) = self.load() else {
+            return;
+        };
+        file.pending_sweeps.retain(|sweep| !done.contains(sweep));
+        let _ = self.save(&file);
+    }
+
+    fn end_replaced_sessions(&self, sweep: &ReplacedSessionsSweep, now: f64) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut file = self.load()?;
+        if !end_replaced_sessions(&mut file, sweep, now) {
             return Ok(());
         }
         prune_ended_sessions(&mut file.ended_sessions, now, || {
@@ -383,8 +452,7 @@ impl AgentHookSessionStore {
         if !self.path.exists() {
             return Ok(AgentHookSessionFile {
                 version: 1,
-                sessions: BTreeMap::new(),
-                ended_sessions: Vec::new(),
+                ..AgentHookSessionFile::default()
             });
         }
         let raw = fs::read_to_string(&self.path)
@@ -586,33 +654,53 @@ fn mark_ended(ended: &mut Vec<EndedAgentHookSession>, mut entry: EndedAgentHookS
     ended.push(entry);
 }
 
-/// Ends the sessions of terminal `tab` last seen no later than `up_to`.
-/// Returns whether any ended.
-fn end_replaced_sessions(file: &mut AgentHookSessionFile, tab: &str, up_to: f64, now: f64) -> bool {
-    if tab.is_empty() {
+/// Ends the sessions `sweep` covers. Returns whether any ended.
+fn end_replaced_sessions(
+    file: &mut AgentHookSessionFile,
+    sweep: &ReplacedSessionsSweep,
+    now: f64,
+) -> bool {
+    if sweep.tab.is_empty() {
         return false;
     }
     let replaced: Vec<String> = file
         .sessions
         .iter()
-        .filter(|(_, record)| tab_identity(&record.surface_id) == tab && record.updated_at <= up_to)
+        .filter(|(_, record)| {
+            tab_identity(&record.surface_id) == sweep.tab
+                && record.updated_at <= sweep.up_to
+                && !runs_in_another_process(record, sweep.pid)
+        })
         .map(|(key, _)| key.clone())
         .collect();
     for key in &replaced {
         if let Some(record) = file.sessions.remove(key) {
-            mark_ended(
-                &mut file.ended_sessions,
-                EndedAgentHookSession {
-                    session_id: record.session_id,
-                    workspace_id: record.workspace_id,
-                    surface_id: record.surface_id,
-                    updated_at: now,
-                    user_exit: false,
-                },
-            );
+            mark_ended(&mut file.ended_sessions, ended_entry(record, now));
         }
     }
     !replaced.is_empty()
+}
+
+/// The session still runs, in another process than the one that ended: an
+/// agent that started the ending one, or one suspended with Ctrl+Z.
+fn runs_in_another_process(record: &AgentHookSessionRecord, ended_pid: Option<u32>) -> bool {
+    record
+        .pid
+        .is_some_and(|pid| Some(pid) != ended_pid && process_running(pid))
+}
+
+fn process_running(pid: u32) -> bool {
+    pid != 0 && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn ended_entry(record: AgentHookSessionRecord, now: f64) -> EndedAgentHookSession {
+    EndedAgentHookSession {
+        session_id: record.session_id,
+        workspace_id: record.workspace_id,
+        surface_id: record.surface_id,
+        updated_at: now,
+        user_exit: false,
+    }
 }
 
 fn exited_by_user(ended: &[EndedAgentHookSession], session_id: &str, surface_id: &str) -> bool {
@@ -1056,6 +1144,82 @@ mod tests {
     }
 
     #[test]
+    fn an_older_session_another_process_still_runs_is_not_ended() {
+        let dir = tempdir().unwrap();
+        let claude = AgentHookSessionStore::new_for_dir("claude", dir.path());
+        let codex = AgentHookSessionStore::new_for_dir("codex", dir.path());
+        let running = std::process::id();
+        let gone = u32::MAX;
+        let at = |session_id: &str, updated_at: f64, pid: u32| AgentHookSessionRecord {
+            surface_id: "1:tab".to_string(),
+            updated_at,
+            pid: Some(pid),
+            ..test_record(session_id)
+        };
+        // Codex started Claude in its terminal and still runs (this test's
+        // process stands in for it); an older Codex session there crashed;
+        // Claude's /clear left session A in the same Claude process as B.
+        let claude_pid = gone - 1;
+        for record in [
+            at("codex-outer", 10.0, running),
+            at("codex-crashed", 5.0, gone),
+        ] {
+            codex
+                .update(&record.session_id, |_| record.clone())
+                .unwrap();
+        }
+        for record in [at("A", 15.0, claude_pid), at("B", 20.0, claude_pid)] {
+            claude
+                .update(&record.session_id, |_| record.clone())
+                .unwrap();
+        }
+
+        claude
+            .remove_user_exit("B", Some("workspace"), Some("1:tab"))
+            .unwrap();
+        assert!(claude.lookup("A").unwrap().is_none());
+        assert!(codex.lookup("codex-crashed").unwrap().is_none());
+        assert!(codex.lookup("codex-outer").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_sweep_blocked_by_a_locked_store_is_kept_and_retried() {
+        let dir = tempdir().unwrap();
+        let claude = AgentHookSessionStore::new_for_dir("claude", dir.path());
+        let codex = AgentHookSessionStore::new_for_dir("codex", dir.path());
+        let old = AgentHookSessionRecord {
+            surface_id: "1:tab".to_string(),
+            updated_at: 10.0,
+            ..test_record("codex-old")
+        };
+        codex.update("codex-old", |_| old.clone()).unwrap();
+        let quit = AgentHookSessionRecord {
+            surface_id: "1:tab".to_string(),
+            updated_at: 20.0,
+            ..test_record("claude")
+        };
+        claude.update("claude", |_| quit.clone()).unwrap();
+
+        let held = codex.lock().unwrap();
+        claude
+            .remove_user_exit("claude", Some("workspace"), Some("1:tab"))
+            .unwrap();
+        assert!(codex.lookup("codex-old").unwrap().is_some());
+        let pending = claude.load().unwrap().pending_sweeps;
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].tab.as_str(), pending[0].up_to), ("tab", 20.0));
+        drop(held);
+
+        // The next hook of this agent finishes it.
+        let other = test_record("other");
+        claude
+            .update_from_hook("other", true, |_| other.clone())
+            .unwrap();
+        assert!(codex.lookup("codex-old").unwrap().is_none());
+        assert!(claude.load().unwrap().pending_sweeps.is_empty());
+    }
+
+    #[test]
     fn ended_sessions_are_bounded_to_recent_entries() {
         let dir = tempdir().unwrap();
         let store = AgentHookSessionStore::new_for_dir("codex", dir.path());
@@ -1178,6 +1342,7 @@ mod tests {
                     user_exit: false,
                 },
             ],
+            ..AgentHookSessionFile::default()
         };
         store.save(&stale_file).unwrap();
 
@@ -1239,6 +1404,7 @@ mod tests {
                     updated_at: 10.0,
                     user_exit: false,
                 }],
+                ..AgentHookSessionFile::default()
             })
             .unwrap();
         store
@@ -1675,7 +1841,8 @@ mod tests {
     }
 
     #[test]
-    fn upsert_snapshot_supersedes_same_tab_across_panes_and_clears_ended_tombstone() {
+    fn upsert_snapshot_supersedes_same_tab_across_panes_and_moves_the_tombstone_to_the_old_session()
+    {
         let dir = tempdir().expect("tempdir");
         let store = AgentHookSessionStore::new_for_dir("agy", dir.path());
 
@@ -1716,6 +1883,8 @@ mod tests {
 
         let raw: serde_json::Value =
             serde_json::from_slice(&fs::read(&store.path).expect("read store")).expect("json");
-        assert!(raw.get("ended_sessions").is_none());
+        // The new session's tombstone is cleared; the one it replaced gets one.
+        assert_eq!(raw["ended_sessions"].as_array().map(Vec::len), Some(1));
+        assert_eq!(raw["ended_sessions"][0]["session_id"], "old-conv");
     }
 }
