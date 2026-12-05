@@ -218,7 +218,8 @@
       return;
     }
     pane.tabs.splice(index, 1);
-    pane.active = Math.min(pane.active, pane.tabs.length - 1);
+    if (index < pane.active) pane.active--;
+    else pane.active = Math.min(pane.active, pane.tabs.length - 1);
   }
   function addTab() {
     const pane = focusedPane();
@@ -345,7 +346,9 @@
       }
       case "agent-team": {
         const home = activeWs().focus;
-        (opts.agents || "codex,claude").split(",").slice(0, 3).forEach((agent, index) => {
+        const requested = (opts.agents || "codex,claude").split(",").map((a) => a.trim()).filter(Boolean).slice(0, 3);
+        const agents = requested.length ? requested : ["codex", "claude"];
+        agents.forEach((agent, index) => {
           split(index === 0 ? "right" : "down", makeTab(agent, [
             span("m", "$ ") + esc(agent),
             span("m", "reading AGENTS.md"),
@@ -432,6 +435,7 @@
     tab.lines = [span("m", "$ ") + "terraform plan", "Refreshing state..."];
     tab.busy = true;
     later(still ? 0 : 1400, () => {
+      if (!locate(tab) || tab.mode !== "busy") return;
       print(tab, span("g", "No changes.") + " Infrastructure matches the configuration.", "");
       tab.busy = false;
       tab.mode = "shell";
@@ -619,20 +623,32 @@
     const asking = web.tree.tabs[0];
     const plan = infra.tree.tabs[0];
     const d = still ? 0 : 1;
-    later(1200 * d, () => { print(dev, span("m", "POST /login   200  41ms")); render(); });
-    later(2600 * d, () => { print(dev, span("m", "POST /login   ") + span("y", "429") + span("m", "   1ms")); render(); });
+    const liveBusy = (tab) => locate(tab) && tab.mode === "busy";
+    later(1200 * d, () => {
+      if (!liveBusy(dev)) return;
+      print(dev, span("m", "POST /login   200  41ms"));
+      render();
+    });
+    later(2600 * d, () => {
+      if (!liveBusy(dev)) return;
+      print(dev, span("m", "POST /login   ") + span("y", "429") + span("m", "   1ms"));
+      render();
+    });
     later(3400 * d, () => {
+      if (!liveBusy(asking)) return;
       print(asking, "", "Run " + span("w", "db/migrations/0042_orders.sql") + " now? [y/n]");
       asking.mode = "ask";
       raise(asking, "Agent needs you");
     });
     later(5200 * d, () => {
+      if (!liveBusy(agent)) return;
       print(agent, "      42 passed, 0 failed", "", span("g", "done ") + " /login allows 5 tries a minute", "");
       agent.mode = "shell";
       agent.busy = false;
       render();
     });
     later(11000 * d, () => {
+      if (!liveBusy(plan)) return;
       print(plan, span("r", "Error: ") + "credentials have expired");
       plan.exit = 1;
       raise(plan, "Process exited with code 1");

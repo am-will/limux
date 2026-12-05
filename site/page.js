@@ -32,6 +32,7 @@
       button.type = "button";
       button.className = "copy";
       button.textContent = "Copy";
+      let resetTimer = 0;
       button.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(box.querySelector("code").textContent);
@@ -39,7 +40,8 @@
         } catch {
           button.textContent = "Press Ctrl+C";
         }
-        setTimeout(() => { button.textContent = "Copy"; }, 1600);
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => { button.textContent = "Copy"; }, 1600);
       });
       box.append(button);
     }
