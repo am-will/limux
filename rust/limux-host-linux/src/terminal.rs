@@ -52,6 +52,7 @@ struct GhosttyState {
 unsafe impl Send for GhosttyState {}
 unsafe impl Sync for GhosttyState {}
 
+static GHOSTTY_LIB_INIT: OnceLock<()> = OnceLock::new();
 static GHOSTTY: OnceLock<GhosttyState> = OnceLock::new();
 static CURRENT_COLOR_SCHEME: AtomicI32 = AtomicI32::new(GHOSTTY_COLOR_SCHEME_LIGHT);
 static CURRENT_SCROLLBAR_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -1165,12 +1166,17 @@ fn serialized_config(config: ghostty_config_t) -> Option<String> {
     contents
 }
 
+fn ensure_ghostty_initialized() {
+    GHOSTTY_LIB_INIT.get_or_init(|| unsafe {
+        let rc = ghostty_init(0, ptr::null_mut());
+        assert_eq!(rc, 0, "ghostty_init failed with status {rc}");
+    });
+}
+
 /// Initialize the global Ghostty app. Must be called once before creating surfaces.
 pub fn init_ghostty() {
     GHOSTTY.get_or_init(|| {
-        unsafe {
-            ghostty_init(0, ptr::null_mut());
-        }
+        ensure_ghostty_initialized();
 
         {
             let mut current = CURRENT_TERMINAL_FONT
@@ -5129,10 +5135,7 @@ mod tests {
 
     #[test]
     fn preload_limux_ghostty_defaults_sets_epoll_and_lets_user_override() {
-        static INIT: OnceLock<()> = OnceLock::new();
-        INIT.get_or_init(|| unsafe {
-            assert_eq!(ghostty_init(0, ptr::null_mut()), 0);
-        });
+        ensure_ghostty_initialized();
 
         let resolve_backend = |user_cfg: Option<&str>| -> Option<String> {
             unsafe {
