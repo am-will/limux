@@ -1387,14 +1387,31 @@ enum AgentHookPersistenceAction {
     Upsert,
     Preserve,
     Remove,
+    UserExit,
 }
 
-fn agent_hook_persistence_action(event: &str) -> AgentHookPersistenceAction {
+fn agent_hook_persistence_action(event: &str, payload: &Value) -> AgentHookPersistenceAction {
     match event {
         "Cleanup" | "cleanup" | "restore-exit" => AgentHookPersistenceAction::Remove,
+        // The user quit the agent or logged out: don't bring it back on the
+        // next start. Every other end (Limux closing and signalling it, a
+        // crash) keeps it restorable.
+        "SessionEnd" | "session-end" if session_end_is_user_exit(payload) => {
+            AgentHookPersistenceAction::UserExit
+        }
         "SessionEnd" | "session-end" => AgentHookPersistenceAction::Preserve,
         _ => AgentHookPersistenceAction::Upsert,
     }
+}
+
+/// Claude Code's `SessionEnd` reasons for /exit, Ctrl+C twice or Ctrl+D, and
+/// /logout. Gemini reports "exit" for every shutdown, signals included, and
+/// Codex sends no reason, so neither can tell a user exit apart.
+fn session_end_is_user_exit(payload: &Value) -> bool {
+    matches!(
+        hook_str(payload, &["reason"]),
+        Some("prompt_input_exit" | "logout")
+    )
 }
 
 fn hook_additional_context(payload: &Value) -> Option<String> {
@@ -1439,11 +1456,26 @@ fn persist_agent_hook_session(
     };
 
     let store = agent_hooks::AgentHookSessionStore::new(agent);
-    match agent_hook_persistence_action(event) {
-        AgentHookPersistenceAction::Remove => {
+    match agent_hook_persistence_action(event, payload) {
+        AgentHookPersistenceAction::UserExit
+            if !hook_runs_in_limux_terminal(args, limux_env_value) =>
+        {
+            // The same conversation quit outside Limux: its Limux terminal
+            // keeps it.
+            write_agent_hook_debug(agent, event, "skip_missing_limux_target", || {
+                json!({
+                    "session_id": session_id,
+                    "payload_keys": payload_keys(payload),
+                })
+            });
+            return Ok(());
+        }
+        action @ (AgentHookPersistenceAction::Remove | AgentHookPersistenceAction::UserExit) => {
             let (workspace_id, surface_id) =
                 agent_hook_cleanup_scope(args, payload, limux_env_value);
-            let result = store.remove(&session_id, workspace_id.as_deref(), surface_id.as_deref());
+            let (workspace_id, surface_id) = (workspace_id.as_deref(), surface_id.as_deref());
+            let user_exit = action == AgentHookPersistenceAction::UserExit;
+            let result = store.end(&session_id, workspace_id, surface_id, user_exit);
             if result.is_ok() {
                 write_agent_hook_debug(agent, event, "removed", || {
                     json!({
@@ -1500,7 +1532,8 @@ fn persist_agent_hook_session(
     let proc_cwd = ancestor_pid.and_then(proc_cwd_path);
     let proc_env = ancestor_pid.and_then(proc_allowed_environment);
 
-    let result = store.update(&session_id, |existing| {
+    let starts_session = matches!(event, "SessionStart" | "session-start");
+    let result = store.update_from_hook(&session_id, starts_session, |existing| {
         let cwd = hook_cwd(payload)
             .or_else(|| proc_cwd.clone())
             .or_else(|| existing.and_then(|record| record.cwd.clone()));
@@ -1537,6 +1570,25 @@ fn persist_agent_hook_session(
     result
 }
 
+/// The hook runs in a Limux terminal: Limux set its target in the agent's
+/// environment, or passed it on the command line.
+fn hook_runs_in_limux_terminal(
+    args: &[String],
+    env_value: impl Fn(&str) -> Option<String>,
+) -> bool {
+    limux_surface_target(args, env_value).is_some_and(|surface| !surface.trim().is_empty())
+}
+
+/// The terminal Limux named for the hook: `--surface`, else its environment.
+fn limux_surface_target(
+    args: &[String],
+    env_value: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    parse_opt(args, "--surface")
+        .or_else(|| env_value("LIMUX_SURFACE_ID"))
+        .or_else(|| env_value("LIMUX_TAB_ID"))
+}
+
 fn agent_hook_cleanup_scope(
     args: &[String],
     payload: &Value,
@@ -1545,9 +1597,7 @@ fn agent_hook_cleanup_scope(
     let workspace = parse_opt(args, "--workspace")
         .or_else(|| env_value("LIMUX_WORKSPACE_ID"))
         .or_else(|| hook_str(payload, &["workspace_id"]).map(str::to_string));
-    let surface = parse_opt(args, "--surface")
-        .or_else(|| env_value("LIMUX_SURFACE_ID"))
-        .or_else(|| env_value("LIMUX_TAB_ID"))
+    let surface = limux_surface_target(args, &env_value)
         .or_else(|| hook_str(payload, &["surface_id", "tab_id"]).map(str::to_string));
     (workspace, surface)
 }
@@ -5600,24 +5650,63 @@ mod cli_arg_tests {
 
     #[test]
     fn external_session_end_preserves_restorable_hook_session() {
-        assert_eq!(
-            agent_hook_persistence_action("SessionEnd"),
-            AgentHookPersistenceAction::Preserve
-        );
-        assert_eq!(
-            agent_hook_persistence_action("session-end"),
-            AgentHookPersistenceAction::Preserve
-        );
+        // Limux closing signals the agent: Claude Code ends with "other",
+        // Gemini with "exit", Codex with no reason. All stay restorable.
+        for payload in [
+            json!({}),
+            json!({"reason": "other"}),
+            json!({"reason": "exit"}),
+            json!({"reason": "clear"}),
+            json!({"reason": "resume"}),
+        ] {
+            for event in ["SessionEnd", "session-end"] {
+                assert_eq!(
+                    agent_hook_persistence_action(event, &payload),
+                    AgentHookPersistenceAction::Preserve,
+                    "{event} {payload}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_end_the_user_asked_for_removes_restorable_hook_session() {
+        for reason in ["prompt_input_exit", "logout"] {
+            let payload = json!({"hook_event_name": "SessionEnd", "reason": reason});
+            for event in ["SessionEnd", "session-end"] {
+                assert_eq!(
+                    agent_hook_persistence_action(event, &payload),
+                    AgentHookPersistenceAction::UserExit,
+                    "{event} {reason}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn user_exit_ends_a_session_only_from_a_limux_terminal() {
+        let none = |_: &str| None;
+        assert!(!hook_runs_in_limux_terminal(&[], none));
+        assert!(!hook_runs_in_limux_terminal(&[], |_: &str| Some(
+            " ".to_string()
+        )));
+        assert!(hook_runs_in_limux_terminal(
+            &["--surface".to_string(), "2:tab".to_string()],
+            none
+        ));
+        assert!(hook_runs_in_limux_terminal(&[], |key: &str| {
+            (key == "LIMUX_TAB_ID").then(|| "tab".to_string())
+        }));
     }
 
     #[test]
     fn internal_cleanup_removes_restorable_hook_session() {
         assert_eq!(
-            agent_hook_persistence_action("cleanup"),
+            agent_hook_persistence_action("cleanup", &json!({})),
             AgentHookPersistenceAction::Remove
         );
         assert_eq!(
-            agent_hook_persistence_action("restore-exit"),
+            agent_hook_persistence_action("restore-exit", &json!({})),
             AgentHookPersistenceAction::Remove
         );
     }
