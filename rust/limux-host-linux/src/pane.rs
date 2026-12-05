@@ -593,8 +593,9 @@ pub fn create_pane(
     tab_overlay.set_hexpand(true);
 
     // tab_strip holds the actual tab buttons (natural width). A WindowHandle
-    // sibling to its right soaks up the remaining space and drags the window
-    // when clicked, so the empty area after the last tab is also draggable.
+    // sibling to its right soaks up the remaining space so single-click drag
+    // still moves the window while double-clicking the empty area opens a new
+    // terminal tab in this pane.
     let tab_strip = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(0)
@@ -744,6 +745,7 @@ pub fn create_pane(
             }
         });
     }
+    install_tab_strip_empty_double_click(&tab_drag_filler, &outer);
     // Handlers owned by the pane's own widgets hold it weakly: a strong ref
     // would keep a closed pane alive forever.
     {
@@ -793,6 +795,45 @@ pub fn create_pane(
     });
 
     outer
+}
+
+fn should_claim_empty_strip_press(n_press: i32) -> bool {
+    n_press >= 2
+}
+
+fn should_open_tab_on_empty_strip_press(n_press: i32) -> bool {
+    n_press == 2
+}
+
+fn install_tab_strip_empty_double_click(
+    tab_drag_filler: &gtk::WindowHandle,
+    pane_widget: &gtk::Box,
+) {
+    let double_click = gtk::GestureClick::new();
+    double_click.set_button(gtk::gdk::BUTTON_PRIMARY);
+    // Capture phase runs before GtkWindowHandle's own bubble-phase click
+    // controller. Claiming all multi-presses (n_press >= 2) keeps
+    // GtkWindowHandle from seeing a desynced n_press == 2 on a fast
+    // triple-click and toggling window maximize, while single-click drag
+    // remains unclaimed so dragging still moves the window.
+    double_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let pane_widget = pane_widget.downgrade();
+    double_click.connect_pressed(move |gesture, n_press, _, _| {
+        if !should_claim_empty_strip_press(n_press) {
+            return;
+        }
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        if !should_open_tab_on_empty_strip_press(n_press) {
+            return;
+        }
+        let pane_widget = pane_widget.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(pane_widget) = pane_widget.upgrade() {
+                add_terminal_tab_to_pane(&pane_widget.upcast());
+            }
+        });
+    });
+    tab_drag_filler.add_controller(double_click);
 }
 
 /// Cycle tabs in the focused pane. `delta`: 1 = next, -1 = prev.
@@ -6858,6 +6899,169 @@ mod tests {
         assert!(target.go_forward());
         assert_eq!(target.current_uri().as_deref(), Some(second_url));
         assert!(state_changes.get() > before);
+
+        window.close();
+    }
+
+    #[test]
+    fn empty_tab_strip_press_only_opens_tab_on_double_click() {
+        assert!(!super::should_claim_empty_strip_press(1));
+        assert!(super::should_claim_empty_strip_press(2));
+        assert!(super::should_claim_empty_strip_press(3));
+
+        assert!(!super::should_open_tab_on_empty_strip_press(1));
+        assert!(super::should_open_tab_on_empty_strip_press(2));
+        assert!(!super::should_open_tab_on_empty_strip_press(3));
+    }
+
+    #[test]
+    #[ignore = "requires a graphical display and Ghostty resources"]
+    fn double_clicking_empty_tab_strip_opens_and_focuses_terminal_tab() {
+        use super::{create_pane, find_pane_internals, PaneCallbacks};
+        use crate::app_config::AppConfig;
+        use crate::shortcut_config::default_shortcuts;
+        use crate::terminal;
+        use gtk4 as gtk;
+        use gtk4::glib;
+        use gtk4::prelude::*;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        crate::prepare_ghostty_runtime();
+        gtk::init().expect("GTK display required");
+        terminal::init_ghostty();
+
+        let shortcuts = Rc::new(default_shortcuts());
+        let config = Rc::new(RefCell::new(AppConfig::default()));
+        let callbacks = Rc::new(PaneCallbacks {
+            workspace_id: "ws-1".to_string(),
+            autostart_command: Rc::new(RefCell::new(None)),
+            suppress_next_autostart: Cell::new(false),
+            initial_command: RefCell::new(None),
+            on_split: Box::new(|_, _| {}),
+            on_close_pane: Box::new(|_| {}),
+            on_bell: Box::new(|_, _, _| {}),
+            on_desktop_notification: Box::new(|_, _, _, _, _| {}),
+            on_open_browser_here: Box::new(|_| {}),
+            on_open_url_in_browser: Box::new(|_, _| {}),
+            on_open_keybinds: Box::new(|_| {}),
+            current_shortcuts: Box::new({
+                let shortcuts = shortcuts.clone();
+                move || shortcuts.clone()
+            }),
+            on_capture_shortcut: Rc::new({
+                let shortcuts = shortcuts.clone();
+                move |_, _| Ok((*shortcuts).clone())
+            }),
+            on_pwd_changed: Box::new(|_| {}),
+            on_empty: Box::new(|_, _| {}),
+            on_state_changed: Box::new(|| {}),
+            on_unread_changed: Box::new(|| {}),
+            on_terminal_exited: Box::new(|_, _, _, _| {}),
+            is_pane_visible: Box::new(|_| true),
+            on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+            can_promote_tab_to_workspace: Box::new(|_, _| false),
+            on_promote_tab_to_workspace: Box::new(|_, _| {}),
+            current_config: Box::new(move || config.clone()),
+            workspace_for_pane: Box::new(|_| Some("ws-1".to_string())),
+            control_socket_path: None,
+        });
+
+        let pane = create_pane(callbacks, shortcuts, None, None, false);
+        let internals = find_pane_internals(pane.upcast_ref()).expect("registered pane");
+        let window = gtk::Window::builder()
+            .default_width(800)
+            .default_height(400)
+            .child(&pane)
+            .build();
+        window.present();
+
+        let context = glib::MainContext::default();
+        let pump_until = |pred: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !pred() {
+                assert!(std::time::Instant::now() < deadline, "timed out");
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        pump_until(&|| pane.is_mapped() && pane.width() > 0);
+
+        let filler = internals
+            .tab_strip
+            .next_sibling()
+            .and_downcast::<gtk::WindowHandle>()
+            .expect("empty tab strip filler should be a WindowHandle");
+        let controllers = filler.observe_controllers();
+        let mut capture_click = None;
+        for index in 0..controllers.n_items() {
+            let Some(controller) = controllers
+                .item(index)
+                .and_downcast::<gtk::EventController>()
+            else {
+                continue;
+            };
+            if let Ok(click) = controller.clone().downcast::<gtk::GestureClick>() {
+                if click.propagation_phase() == gtk::PropagationPhase::Capture
+                    && click.button() == gtk::gdk::BUTTON_PRIMARY
+                {
+                    capture_click = Some(click);
+                    continue;
+                }
+            }
+            assert_ne!(
+                controller.propagation_phase(),
+                gtk::PropagationPhase::Capture,
+                "WindowHandle internal controller must not preempt Capture phase"
+            );
+        }
+        let capture_click = capture_click.expect("capture-phase primary GestureClick on filler");
+        let was_maximized = window.is_maximized();
+
+        assert_eq!(internals.tab_state.borrow().tabs.len(), 1);
+        let first_tab_id = internals
+            .tab_state
+            .borrow()
+            .active_tab
+            .clone()
+            .expect("initial active tab");
+
+        // Single click and triple click do not open a new tab.
+        capture_click.emit_by_name::<()>("pressed", &[&1i32, &10.0f64, &10.0f64]);
+        capture_click.emit_by_name::<()>("pressed", &[&3i32, &10.0f64, &10.0f64]);
+        while context.pending() {
+            context.iteration(false);
+        }
+        assert_eq!(internals.tab_state.borrow().tabs.len(), 1);
+
+        // Double click opens a second terminal tab, activates it, and focuses it.
+        capture_click.emit_by_name::<()>("pressed", &[&2i32, &10.0f64, &10.0f64]);
+        pump_until(&|| internals.tab_state.borrow().tabs.len() == 2);
+
+        let second_tab_id = internals
+            .tab_state
+            .borrow()
+            .active_tab
+            .clone()
+            .expect("second active tab");
+        assert_ne!(second_tab_id, first_tab_id);
+        let second_content = internals
+            .tab_state
+            .borrow()
+            .tabs
+            .iter()
+            .find(|entry| entry.id == second_tab_id)
+            .expect("second tab entry")
+            .content
+            .clone();
+        pump_until(&|| {
+            gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focused| {
+                focused == second_content || focused.is_ancestor(&second_content)
+            })
+        });
+        assert_eq!(window.is_maximized(), was_maximized);
 
         window.close();
     }

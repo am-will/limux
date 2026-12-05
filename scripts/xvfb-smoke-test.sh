@@ -466,6 +466,7 @@ for regression in \
   pane::tests::pane_summaries_for_widgets_preserves_caller_leaf_order \
   pane::tests::pre_map_browser_navigation_survives_first_map \
   pane::tests::browser_back_and_forward_report_destination_uri_immediately \
+  pane::tests::double_clicking_empty_tab_strip_opens_and_focuses_terminal_tab \
   split_tree::tests::split_node_swaps_leaf_panes_and_locates_nearest_split_ratio \
   window::tests::swapped_split_node_panes_report_swapped_order_and_indices \
   window::pane_create_tests::pane_swap_and_list_preserve_swapped_leaf_order \

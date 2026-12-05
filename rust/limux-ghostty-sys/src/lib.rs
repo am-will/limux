@@ -100,6 +100,7 @@ pub const GHOSTTY_ACTION_CLOSE_WINDOW: c_int = 49;
 pub const GHOSTTY_ACTION_RING_BELL: c_int = 50;
 pub const GHOSTTY_ACTION_OPEN_URL: c_int = 54;
 pub const GHOSTTY_ACTION_SHOW_CHILD_EXITED: c_int = 55;
+pub const GHOSTTY_ACTION_PROGRAM_STATUS: c_int = 66;
 
 pub type ghostty_action_mouse_shape_e = c_int;
 
@@ -460,7 +461,7 @@ pub struct ghostty_action_s {
 
 // We only need a subset of the action union — for matching on tag
 // we just access the right field after checking the tag.
-// Must be exactly 24 bytes to match the C union.
+// Must be 48 bytes to match the C union (`ghostty_action_program_status_s`).
 #[repr(C)]
 pub union ghostty_action_u {
     pub scrollbar: ghostty_action_scrollbar_s,
@@ -472,7 +473,20 @@ pub union ghostty_action_u {
     pub mouse_visibility: ghostty_action_mouse_visibility_e,
     pub mouse_over_link: ghostty_action_mouse_over_link_s,
     pub child_exited: ghostty_surface_message_childexited_s,
-    _padding: [u8; 24],
+    pub program_status: ghostty_action_program_status_s,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ghostty_action_program_status_s {
+    pub event: c_int,
+    pub state: c_int,
+    pub kind: c_int,
+    pub progress: i8,
+    pub id: *const c_char,
+    pub app: *const c_char,
+    pub title: *const c_char,
+    pub msg: *const c_char,
 }
 
 #[repr(C)]
@@ -754,8 +768,11 @@ mod tests {
             24
         );
 
-        assert_eq!(size_of::<ghostty_action_u>(), 24);
-        assert_eq!(size_of::<ghostty_action_s>(), 32);
+        assert_eq!(size_of::<ghostty_action_program_status_s>(), 48);
+        assert_eq!(align_of::<ghostty_action_program_status_s>(), 8);
+        assert_eq!(size_of::<ghostty_action_u>(), 48);
+        assert_eq!(align_of::<ghostty_action_u>(), 8);
+        assert_eq!(size_of::<ghostty_action_s>(), 56);
         assert_eq!(offset_of!(ghostty_action_s, action), 8);
         assert_eq!(size_of::<ghostty_action_pwd_s>(), 24);
         assert_eq!(size_of::<ghostty_surface_message_childexited_s>(), 16);
