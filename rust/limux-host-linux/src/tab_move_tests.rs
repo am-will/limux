@@ -502,19 +502,20 @@ fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
         &second_tab_id,
         None
     ));
-    pump_until(std::time::Duration::from_secs(2), || {
-        state.borrow().workspaces.len() == 2
-    });
-    assert_eq!(state.borrow().workspaces.len(), 2);
-    assert_eq!(tab_ids(&source_pane), vec![sole_tab_id.clone()]);
     let promoted_pane = {
         let s = state.borrow();
+        assert_eq!(s.workspaces.len(), 2);
         let active = s.active_workspace().unwrap();
         find_leaf_pane(&active.root, gtk::Orientation::Horizontal, true)
     };
     pump_until(std::time::Duration::from_secs(2), || {
-        tab_ids(&promoted_pane).contains(&second_tab_id)
+        pane::tab_content_attached(&promoted_pane, &second_tab_id)
     });
+    assert!(
+        pane::tab_content_attached(&promoted_pane, &second_tab_id),
+        "promoted tab content did not attach after repaint"
+    );
+    assert_eq!(tab_ids(&source_pane), vec![sole_tab_id.clone()]);
     assert_eq!(tab_ids(&promoted_pane), vec![second_tab_id.clone()]);
 
     // Dropping a tab onto a workspace group header promotes it directly into that group.
@@ -527,11 +528,9 @@ fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
         &payload,
         Some(&group_id)
     ));
-    pump_until(std::time::Duration::from_secs(2), || {
-        state.borrow().workspaces.len() == 3
-    });
     let (grouped_ws_id, grouped_pane) = {
         let s = state.borrow();
+        assert_eq!(s.workspaces.len(), 3);
         let active = s.active_workspace().unwrap();
         (
             active.id.clone(),
@@ -539,8 +538,12 @@ fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
         )
     };
     pump_until(std::time::Duration::from_secs(2), || {
-        tab_ids(&grouped_pane).contains(&third.tab_id)
+        pane::tab_content_attached(&grouped_pane, &third.tab_id)
     });
+    assert!(
+        pane::tab_content_attached(&grouped_pane, &third.tab_id),
+        "grouped tab content did not attach after repaint"
+    );
     assert_eq!(tab_ids(&grouped_pane), vec![third.tab_id]);
     assert!(
         state
@@ -570,11 +573,10 @@ fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
             suppress_initial_autostart: true,
         },
     );
-    pump_until(std::time::Duration::from_millis(300), || {
-        !state.borrow().workspaces[0]
-            .split_container
-            .is_single_pane()
-    });
+    pump_until(std::time::Duration::from_millis(300), || false);
+    assert!(!state.borrow().workspaces[0]
+        .split_container
+        .is_single_pane());
     let right_pane = {
         let s = state.borrow();
         find_leaf_pane(&s.workspaces[0].root, gtk::Orientation::Horizontal, false)
@@ -591,17 +593,33 @@ fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
         &split_tab_id,
         None
     ));
+    let split_promoted_pane = {
+        let s = state.borrow();
+        assert_eq!(s.workspaces.len(), 4);
+        let active = s.active_workspace().unwrap();
+        find_leaf_pane(&active.root, gtk::Orientation::Horizontal, true)
+    };
     pump_until(std::time::Duration::from_secs(2), || {
-        state.borrow().workspaces.len() == 4
-            && state.borrow().workspaces[0]
-                .split_container
-                .is_single_pane()
+        pane::tab_content_attached(&split_promoted_pane, &split_tab_id)
+            && right_pane.parent().is_none()
     });
-    assert_eq!(state.borrow().workspaces.len(), 4);
+    assert!(
+        pane::tab_content_attached(&split_promoted_pane, &split_tab_id),
+        "split-pane promoted tab content did not attach after repaint"
+    );
+    assert!(
+        right_pane.parent().is_none(),
+        "empty source split pane did not detach after repaint"
+    );
     assert!(state.borrow().workspaces[0]
         .split_container
         .is_single_pane());
+    assert!(
+        !can_promote_tab_to_workspace(&state, &right_pane, &split_tab_id),
+        "retired pane must not be considered promotable"
+    );
 
     let window = state.borrow().window.clone();
     window.close();
+    pump_until(std::time::Duration::from_millis(200), || false);
 }

@@ -1707,13 +1707,14 @@ const BASE_CSS: &str = r#"
     border-color: alpha(@accent_bg_color, 0.85);
 }
 .limux-sidebar-drop-hint {
-    background-color: alpha(@window_bg_color, 0.92);
+    background-color: alpha(@accent_bg_color, 0.1);
     color: @accent_color;
     border: 1px dashed alpha(@accent_bg_color, 0.65);
-    border-radius: 999px;
-    padding: 4px 10px;
+    border-radius: 8px;
+    padding: 6px 10px;
     font-size: 11.5px;
     font-weight: 600;
+    transition: background-color 150ms ease, border-color 150ms ease;
 }
 .limux-sidebar-drop-hint.limux-tab-drop-target {
     background-color: alpha(@accent_bg_color, 0.24);
@@ -2083,23 +2084,22 @@ pub fn build_window(app: &adw::Application) {
 
     let sidebar_drop_hint = gtk::Label::builder()
         .label("+ Move to new workspace")
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::End)
-        .margin_bottom(10)
+        .halign(gtk::Align::Fill)
+        .margin_start(6)
+        .margin_end(6)
+        .margin_top(2)
+        .margin_bottom(2)
         .visible(false)
         .build();
-    sidebar_drop_hint.set_can_target(false);
     sidebar_drop_hint.add_css_class("limux-sidebar-drop-hint");
-
-    let sidebar_scroll_overlay = gtk::Overlay::builder()
-        .vexpand(true)
-        .child(&sidebar_scroll)
-        .build();
-    sidebar_scroll_overlay.add_overlay(&sidebar_drop_hint);
 
     let sidebar_drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
     sidebar_drop.set_preload(true);
     sidebar_scroll.add_controller(sidebar_drop.clone());
+
+    let sidebar_hint_drop = gtk::DropTarget::new(glib::Type::STRING, gtk::gdk::DragAction::MOVE);
+    sidebar_hint_drop.set_preload(true);
+    sidebar_drop_hint.add_controller(sidebar_hint_drop.clone());
 
     // Draggable spacer at the top of the sidebar (for window move)
     let sidebar_drag_area = gtk::Box::builder()
@@ -2151,7 +2151,8 @@ pub fn build_window(app: &adw::Application) {
     sidebar.add_css_class("limux-sidebar");
     sidebar.append(&sidebar_drag_area);
     sidebar.append(&sidebar_header_handle);
-    sidebar.append(&sidebar_scroll_overlay);
+    sidebar.append(&sidebar_scroll);
+    sidebar.append(&sidebar_drop_hint);
     let ssh_button_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(6)
@@ -2454,35 +2455,55 @@ pub fn build_window(app: &adw::Application) {
 
     let tab_drag_listener_id = {
         let state = Rc::downgrade(&state);
-        let btn = new_ws_btn.clone();
-        let sidebar_scroll = sidebar_scroll.clone();
-        let sidebar_drop_hint = sidebar_drop_hint.clone();
+        let btn = new_ws_btn.downgrade();
+        let sidebar_scroll = sidebar_scroll.downgrade();
+        let sidebar_drop_hint = sidebar_drop_hint.downgrade();
         pane::on_tab_drag_change(move |dragging| {
             let promotable = dragging
                 && state
                     .upgrade()
                     .is_some_and(|state| active_dragged_tab_can_promote(&state));
-            if promotable {
-                btn.add_css_class("limux-tab-drag-active");
-                sidebar_scroll.add_css_class("limux-tab-drag-active");
-                sidebar_drop_hint.set_visible(true);
-            } else {
-                btn.remove_css_class("limux-tab-drag-active");
-                btn.remove_css_class("limux-tab-drop-target");
-                sidebar_scroll.remove_css_class("limux-tab-drag-active");
-                sidebar_scroll.remove_css_class("limux-tab-drop-target");
-                sidebar_drop_hint.remove_css_class("limux-tab-drop-target");
-                sidebar_drop_hint.set_visible(false);
+            if let Some(btn) = btn.upgrade() {
+                if promotable {
+                    btn.add_css_class("limux-tab-drag-active");
+                } else {
+                    btn.remove_css_class("limux-tab-drag-active");
+                    btn.remove_css_class("limux-tab-drop-target");
+                }
+            }
+            if let Some(sidebar_scroll) = sidebar_scroll.upgrade() {
+                if promotable {
+                    sidebar_scroll.add_css_class("limux-tab-drag-active");
+                } else {
+                    sidebar_scroll.remove_css_class("limux-tab-drag-active");
+                    sidebar_scroll.remove_css_class("limux-tab-drop-target");
+                }
+            }
+            if let Some(sidebar_drop_hint) = sidebar_drop_hint.upgrade() {
+                if promotable {
+                    sidebar_drop_hint.set_visible(true);
+                } else {
+                    sidebar_drop_hint.remove_css_class("limux-tab-drop-target");
+                    sidebar_drop_hint.set_visible(false);
+                }
             }
         })
     };
+    window.connect_destroy(move |_| {
+        pane::remove_tab_drag_listener(tab_drag_listener_id);
+    });
 
     {
         let state = state.clone();
         let sidebar_scroll = sidebar_scroll.clone();
+        let sidebar_list = sidebar_list.clone();
         let sidebar_drop_hint = sidebar_drop_hint.clone();
-        sidebar_drop.connect_motion(move |_, _, _| {
-            if pane::is_tab_dragging() && active_dragged_tab_can_promote(&state) {
+        sidebar_drop.connect_motion(move |_, x, y| {
+            let over_child_row = sidebar_scroll
+                .translate_coordinates(&sidebar_list, x, y)
+                .is_some_and(|(_, list_y)| sidebar_list.row_at_y(list_y as i32).is_some());
+            if !over_child_row && pane::is_tab_dragging() && active_dragged_tab_can_promote(&state)
+            {
                 sidebar_scroll.add_css_class("limux-tab-drop-target");
                 sidebar_drop_hint.add_css_class("limux-tab-drop-target");
                 gtk::gdk::DragAction::MOVE
@@ -2504,8 +2525,51 @@ pub fn build_window(app: &adw::Application) {
     {
         let state = state.clone();
         let sidebar_scroll = sidebar_scroll.clone();
+        let sidebar_list = sidebar_list.clone();
         let sidebar_drop_hint = sidebar_drop_hint.clone();
-        sidebar_drop.connect_drop(move |_, value, _, _| {
+        sidebar_drop.connect_drop(move |_, value, x, y| {
+            sidebar_scroll.remove_css_class("limux-tab-drop-target");
+            sidebar_drop_hint.remove_css_class("limux-tab-drop-target");
+            let over_child_row = sidebar_scroll
+                .translate_coordinates(&sidebar_list, x, y)
+                .is_some_and(|(_, list_y)| sidebar_list.row_at_y(list_y as i32).is_some());
+            if over_child_row {
+                return false;
+            }
+            let Ok(payload) = value.get::<String>() else {
+                return false;
+            };
+            if payload.starts_with(sidebar_groups::GROUP_DRAG_PREFIX) || !payload.contains(':') {
+                return false;
+            }
+            create_workspace_for_tab(&state, &payload)
+        });
+    }
+
+    {
+        let state = state.clone();
+        let sidebar_drop_hint = sidebar_drop_hint.clone();
+        sidebar_hint_drop.connect_motion(move |_, _, _| {
+            if pane::is_tab_dragging() && active_dragged_tab_can_promote(&state) {
+                sidebar_drop_hint.add_css_class("limux-tab-drop-target");
+                gtk::gdk::DragAction::MOVE
+            } else {
+                sidebar_drop_hint.remove_css_class("limux-tab-drop-target");
+                gtk::gdk::DragAction::empty()
+            }
+        });
+    }
+    {
+        let sidebar_drop_hint = sidebar_drop_hint.clone();
+        sidebar_hint_drop.connect_leave(move |_| {
+            sidebar_drop_hint.remove_css_class("limux-tab-drop-target");
+        });
+    }
+    {
+        let state = state.clone();
+        let sidebar_scroll = sidebar_scroll.clone();
+        let sidebar_drop_hint = sidebar_drop_hint.clone();
+        sidebar_hint_drop.connect_drop(move |_, value, _, _| {
             sidebar_scroll.remove_css_class("limux-tab-drop-target");
             sidebar_drop_hint.remove_css_class("limux-tab-drop-target");
             let Ok(payload) = value.get::<String>() else {
@@ -5554,11 +5618,13 @@ fn can_promote_tab_to_workspace(state: &State, source_pane: &gtk::Widget, tab_id
     if pane::tab_title(source_pane, tab_id).is_none() {
         return false;
     }
-    let single_pane_workspace = {
+    let Some(single_pane_workspace) = ({
         let app_state = state.borrow();
         app_state
-            .workspace_for_widget(source_pane)
-            .is_some_and(|workspace| workspace.split_container.is_single_pane())
+            .workspace_for_pane_widget(source_pane)
+            .map(|workspace| workspace.split_container.is_single_pane())
+    }) else {
+        return false;
     };
     !single_pane_workspace || pane::tab_count_in_pane(source_pane) > 1
 }
@@ -5616,7 +5682,7 @@ fn promote_tab_to_workspace(
     let seed = {
         let app_state = state.borrow();
         let source = app_state
-            .workspace_for_widget(source_pane)
+            .workspace_for_pane_widget(source_pane)
             .map(|workspace| WorkspaceSeedSource {
                 workspace_cwd: workspace.cwd.borrow().clone(),
                 workspace_folder_path: workspace.folder_path.clone(),

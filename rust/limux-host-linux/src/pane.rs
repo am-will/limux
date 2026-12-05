@@ -980,6 +980,12 @@ pub fn tab_count_in_pane(pane_widget: &gtk::Widget) -> usize {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+pub(crate) fn tab_content_attached(pane_widget: &gtk::Widget, tab_id: &str) -> bool {
+    find_pane_internals(pane_widget)
+        .is_some_and(|internals| internals.content_stack.child_by_name(tab_id).is_some())
+}
+
 pub fn close_tab_in_pane(pane_widget: &gtk::Widget, tab_id: &str) -> bool {
     let Some(internals) = find_pane_internals(pane_widget) else {
         return false;
