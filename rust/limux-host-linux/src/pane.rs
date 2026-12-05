@@ -783,6 +783,10 @@ pub fn create_pane(
     outer
 }
 
+fn should_claim_empty_strip_press(n_press: i32) -> bool {
+    n_press >= 2
+}
+
 fn should_open_tab_on_empty_strip_press(n_press: i32) -> bool {
     n_press == 2
 }
@@ -794,15 +798,20 @@ fn install_tab_strip_empty_double_click(
     let double_click = gtk::GestureClick::new();
     double_click.set_button(gtk::gdk::BUTTON_PRIMARY);
     // Capture phase runs before GtkWindowHandle's own bubble-phase click
-    // controller, so claiming n_press == 2 opens a new tab instead of toggling
-    // window maximize while single-click drag still moves the window.
+    // controller. Claiming all multi-presses (n_press >= 2) keeps
+    // GtkWindowHandle from seeing a desynced n_press == 2 on a fast
+    // triple-click and toggling window maximize, while single-click drag
+    // remains unclaimed so dragging still moves the window.
     double_click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let pane_widget = pane_widget.downgrade();
     double_click.connect_pressed(move |gesture, n_press, _, _| {
-        if !should_open_tab_on_empty_strip_press(n_press) {
+        if !should_claim_empty_strip_press(n_press) {
             return;
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
+        if !should_open_tab_on_empty_strip_press(n_press) {
+            return;
+        }
         let pane_widget = pane_widget.clone();
         glib::idle_add_local_once(move || {
             if let Some(pane_widget) = pane_widget.upgrade() {
@@ -6866,6 +6875,10 @@ mod tests {
 
     #[test]
     fn empty_tab_strip_press_only_opens_tab_on_double_click() {
+        assert!(!super::should_claim_empty_strip_press(1));
+        assert!(super::should_claim_empty_strip_press(2));
+        assert!(super::should_claim_empty_strip_press(3));
+
         assert!(!super::should_open_tab_on_empty_strip_press(1));
         assert!(super::should_open_tab_on_empty_strip_press(2));
         assert!(!super::should_open_tab_on_empty_strip_press(3));
