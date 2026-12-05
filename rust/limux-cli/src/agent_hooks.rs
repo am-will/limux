@@ -190,7 +190,9 @@ impl AgentHookSessionStore {
         // restore it when this session ends later.
         for key in &superseded {
             if let Some(old) = file.sessions.remove(key) {
-                mark_ended(&mut file.ended_sessions, ended_entry(old, now));
+                let mut entry = ended_entry(old, now);
+                entry.pid = None;
+                mark_ended(&mut file.ended_sessions, entry);
             }
         }
         file.ended_sessions.retain(|ended| {
@@ -677,11 +679,22 @@ fn process_running_since(pid: u32, seen_at: f64) -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
+    if process_is_dead(&stat) {
+        return false;
+    }
     match (process_start_seconds(&stat), boot_time_seconds()) {
         // One second of slack for the start time's clock-tick rounding.
         (Some(start), Some(boot)) => boot + start <= seen_at + 1.0,
         _ => true,
     }
+}
+
+/// A zombie or dead process (`/proc/<pid>/stat` field 3) still has its start time.
+fn process_is_dead(stat: &str) -> bool {
+    stat.rfind(')')
+        .and_then(|end| stat.get(end + 2..))
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|state| matches!(state, "Z" | "X" | "x"))
 }
 
 /// Seconds after boot the process started (`/proc/<pid>/stat` field 22, in
@@ -729,8 +742,17 @@ fn ended_in_tab<'a>(
 }
 
 fn snapshot_is_ended(ended: &[EndedAgentHookSession], record: &AgentHookSessionRecord) -> bool {
+    let tab = tab_identity(&record.surface_id);
     ended_in_tab(ended, &record.session_id, &record.surface_id)
         .any(|entry| entry.user_exit || (entry.pid.is_some() && entry.pid == record.pid))
+        // A process the user quit in this terminal can't bring back an earlier
+        // session it still names while it exits.
+        || ended.iter().any(|entry| {
+            entry.user_exit
+                && entry.pid.is_some()
+                && entry.pid == record.pid
+                && tab_identity(&entry.surface_id) == tab
+        })
 }
 
 fn exited_by_user(ended: &[EndedAgentHookSession], session_id: &str, surface_id: &str) -> bool {
@@ -1961,5 +1983,64 @@ mod tests {
         // The new session's tombstone is cleared; the one it replaced gets one.
         assert_eq!(raw["ended_sessions"].as_array().map(Vec::len), Some(1));
         assert_eq!(raw["ended_sessions"][0]["session_id"], "old-conv");
+    }
+
+    #[test]
+    fn upsert_snapshot_lets_a_process_switch_back_to_a_session_it_superseded() {
+        let dir = tempdir().expect("tempdir");
+        let store = AgentHookSessionStore::new_for_dir("agy", dir.path());
+        let snap = |id: &str| {
+            let mut r = test_record(id);
+            r.workspace_id = "ws-1".to_string();
+            r.surface_id = "1:tab-a".to_string();
+            r.pid = Some(500);
+            r
+        };
+        assert!(matches!(
+            store.upsert_snapshot(snap("conv-a"), false).unwrap(),
+            SnapshotOutcome::Recorded(_)
+        ));
+        assert!(matches!(
+            store.upsert_snapshot(snap("conv-b"), false).unwrap(),
+            SnapshotOutcome::Recorded(_)
+        ));
+        let back = store.upsert_snapshot(snap("conv-a"), false).unwrap();
+        assert!(
+            matches!(back, SnapshotOutcome::Recorded(_)),
+            "switching back to A was skipped: {back:?}"
+        );
+        assert!(store.lookup("conv-a").unwrap().is_some());
+        assert!(store.lookup("conv-b").unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshot_skips_a_superseded_session_of_a_process_the_user_quit() {
+        let dir = tempdir().expect("tempdir");
+        let store = AgentHookSessionStore::new_for_dir("claude", dir.path());
+        let snap = |id: &str| {
+            let mut r = test_record(id);
+            r.workspace_id = "ws-1".to_string();
+            r.surface_id = "1:tab-a".to_string();
+            r.pid = Some(500);
+            r
+        };
+        store.upsert_snapshot(snap("conv-a"), false).unwrap();
+        store.upsert_snapshot(snap("conv-b"), false).unwrap();
+        store
+            .end("conv-b", Some("ws-1"), Some("1:tab-a"), true)
+            .unwrap();
+        assert_eq!(
+            store.upsert_snapshot(snap("conv-a"), false).unwrap(),
+            SnapshotOutcome::Skipped
+        );
+        assert!(store.lookup("conv-a").unwrap().is_none());
+    }
+
+    #[test]
+    fn process_is_dead_reads_the_stat_state() {
+        assert!(process_is_dead("123 (claude) Z 1 2 3"));
+        assert!(process_is_dead("123 (a) b) X 1"));
+        assert!(!process_is_dead("123 (claude) S 1 2 3"));
+        assert!(!process_is_dead("123 (claude) T 1 2 3"));
     }
 }
