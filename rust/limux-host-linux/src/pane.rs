@@ -78,7 +78,7 @@ fn pane_id_for_initial_state(initial_state: Option<&PaneState>) -> u32 {
 type TabDragCallback = dyn Fn(bool);
 
 thread_local! {
-    static TAB_DRAGGING: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE_TAB_DRAG: RefCell<Option<TabDragPayload>> = const { RefCell::new(None) };
     static TAB_DRAG_LISTENERS: RefCell<std::collections::HashMap<usize, Box<TabDragCallback>>> =
         RefCell::new(std::collections::HashMap::new());
     static TAB_DRAG_NEXT_ID: Cell<usize> = const { Cell::new(1) };
@@ -148,7 +148,16 @@ pub(crate) const MIN_PANE_WIDTH: i32 = 260;
 pub(crate) const MIN_PANE_HEIGHT: i32 = 160;
 
 pub fn is_tab_dragging() -> bool {
-    TAB_DRAGGING.with(|value| value.get())
+    ACTIVE_TAB_DRAG.with(|value| value.borrow().is_some())
+}
+
+pub fn active_tab_drag() -> Option<(u32, String)> {
+    ACTIVE_TAB_DRAG.with(|value| {
+        value
+            .borrow()
+            .as_ref()
+            .map(|payload| (payload.pane_id, payload.tab_id.clone()))
+    })
 }
 
 pub fn on_tab_drag_change(callback: impl Fn(bool) + 'static) -> usize {
@@ -169,11 +178,12 @@ pub fn remove_tab_drag_listener(id: usize) {
     });
 }
 
-fn set_tab_dragging(active: bool) {
-    TAB_DRAGGING.with(|value| value.set(active));
+fn set_tab_dragging(active: Option<TabDragPayload>) {
+    let dragging = active.is_some();
+    ACTIVE_TAB_DRAG.with(|value| *value.borrow_mut() = active);
     TAB_DRAG_LISTENERS.with(|listeners| {
         for callback in listeners.borrow().values() {
-            callback(active);
+            callback(dragging);
         }
     });
 }
@@ -272,6 +282,8 @@ type PaneShortcutStateCallback = dyn Fn() -> Rc<ResolvedShortcutConfig>;
 type PaneShortcutCaptureCallback =
     dyn Fn(ShortcutId, Option<NormalizedShortcut>) -> Result<ResolvedShortcutConfig, String>;
 type PaneSplitWithTabCallback = dyn Fn(&gtk::Widget, &gtk::Widget, gtk::Orientation, String, bool);
+type PaneCanPromoteTabCallback = dyn Fn(&gtk::Widget, &str) -> bool;
+type PanePromoteTabCallback = dyn Fn(&gtk::Widget, &str);
 type PaneConfigCallback = dyn Fn() -> Rc<RefCell<AppConfig>>;
 /// Returns the workspace id that owns a given pane widget, or `None` if the
 /// pane is not yet attached to a workspace. Used to stamp `LIMUX_WORKSPACE_ID`
@@ -300,6 +312,8 @@ pub struct PaneCallbacks {
     pub on_terminal_exited: Box<PaneTerminalExitedCallback>,
     pub is_pane_visible: Box<PaneVisibilityCallback>,
     pub on_split_with_tab: Box<PaneSplitWithTabCallback>,
+    pub can_promote_tab_to_workspace: Box<PaneCanPromoteTabCallback>,
+    pub on_promote_tab_to_workspace: Box<PanePromoteTabCallback>,
     pub current_config: Box<PaneConfigCallback>,
     /// Resolve the workspace id for a given pane widget. May be `None` while
     /// the pane is still being constructed; callers treat that as "unknown".
@@ -964,6 +978,12 @@ pub fn tab_count_in_pane(pane_widget: &gtk::Widget) -> usize {
     find_pane_internals(pane_widget)
         .map(|internals| internals.tab_state.borrow().tabs.len())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn tab_content_attached(pane_widget: &gtk::Widget, tab_id: &str) -> bool {
+    find_pane_internals(pane_widget)
+        .is_some_and(|internals| internals.content_stack.child_by_name(tab_id).is_some())
 }
 
 pub fn close_tab_in_pane(pane_widget: &gtk::Widget, tab_id: &str) -> bool {
@@ -5903,6 +5923,8 @@ mod tests {
                 on_terminal_exited: Box::new(|_, _, _, _| {}),
                 is_pane_visible: Box::new(|_| true),
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+                can_promote_tab_to_workspace: Box::new(|_, _| false),
+                on_promote_tab_to_workspace: Box::new(|_, _| {}),
                 current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                 workspace_for_pane: Box::new(|_| None),
                 control_socket_path: None,
@@ -6048,6 +6070,8 @@ mod tests {
                 on_terminal_exited: Box::new(|_, _, _, _| {}),
                 is_pane_visible: Box::new(|_| true),
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+                can_promote_tab_to_workspace: Box::new(|_, _| false),
+                on_promote_tab_to_workspace: Box::new(|_, _| {}),
                 current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                 workspace_for_pane: Box::new(|_| None),
                 control_socket_path: None,
@@ -6173,6 +6197,8 @@ mod tests {
                 on_terminal_exited: Box::new(|_, _, _, _| {}),
                 is_pane_visible: Box::new(|_| true),
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+                can_promote_tab_to_workspace: Box::new(|_, _| false),
+                on_promote_tab_to_workspace: Box::new(|_, _| {}),
                 current_config: Box::new(|| Rc::new(RefCell::new(AppConfig::default()))),
                 workspace_for_pane: Box::new(|_| None),
                 control_socket_path: None,
@@ -6305,6 +6331,8 @@ mod tests {
                 on_terminal_exited: Box::new(|_, _, _, _| {}),
                 is_pane_visible: Box::new(|_| true),
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+                can_promote_tab_to_workspace: Box::new(|_, _| false),
+                on_promote_tab_to_workspace: Box::new(|_, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
                 control_socket_path: None,
@@ -6460,6 +6488,8 @@ mod tests {
                 on_terminal_exited: Box::new(|_, _, _, _| {}),
                 is_pane_visible: Box::new(|_| true),
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+                can_promote_tab_to_workspace: Box::new(|_, _| false),
+                on_promote_tab_to_workspace: Box::new(|_, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
                 control_socket_path: None,
@@ -6614,6 +6644,8 @@ mod tests {
                 on_terminal_exited: Box::new(|_, _, _, _| {}),
                 is_pane_visible: Box::new(|_| true),
                 on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+                can_promote_tab_to_workspace: Box::new(|_, _| false),
+                on_promote_tab_to_workspace: Box::new(|_, _| {}),
                 current_config: Box::new(move || config.clone()),
                 workspace_for_pane: Box::new(|_| None),
                 control_socket_path: None,
@@ -6697,6 +6729,8 @@ mod tests {
             on_terminal_exited: Box::new(|_, _, _, _| {}),
             is_pane_visible: Box::new(|_| true),
             on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+            can_promote_tab_to_workspace: Box::new(|_, _| false),
+            on_promote_tab_to_workspace: Box::new(|_, _| {}),
             current_config: Box::new(move || config.clone()),
             workspace_for_pane: Box::new(|_| None),
             control_socket_path: None,
@@ -6802,6 +6836,8 @@ mod tests {
             on_terminal_exited: Box::new(|_, _, _, _| {}),
             is_pane_visible: Box::new(|_| true),
             on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+            can_promote_tab_to_workspace: Box::new(|_, _| false),
+            on_promote_tab_to_workspace: Box::new(|_, _| {}),
             current_config: Box::new(move || config.clone()),
             workspace_for_pane: Box::new(|_| None),
             control_socket_path: None,
@@ -6930,6 +6966,8 @@ mod tests {
             on_terminal_exited: Box::new(|_, _, _, _| {}),
             is_pane_visible: Box::new(|_| true),
             on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+            can_promote_tab_to_workspace: Box::new(|_, _| false),
+            on_promote_tab_to_workspace: Box::new(|_, _| {}),
             current_config: Box::new(move || config.clone()),
             workspace_for_pane: Box::new(|_| Some("ws-1".to_string())),
             control_socket_path: None,

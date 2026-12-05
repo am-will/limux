@@ -822,12 +822,19 @@ fn install_group_header_interactions(state: &State, group_id: &str, row: &gtk::L
         let row = row.clone();
         let drop_indicator = drop_indicator.clone();
         drop_target.connect_motion(move |_, _, y| {
+            if crate::pane::is_tab_dragging() {
+                if super::active_dragged_tab_can_promote(&state) {
+                    set_drop_indicator(&row, &drop_indicator, Some("limux-tab-drop-target"));
+                    return gtk::gdk::DragAction::MOVE;
+                }
+                set_drop_indicator(&row, &drop_indicator, None);
+                return gtk::gdk::DragAction::empty();
+            }
             let accepts = {
                 let s = state.borrow();
                 s.workspace_dragging.is_some()
                     || s.group_dragging.as_ref().is_some_and(|id| id != &group_id)
             };
-            // Tabs cannot be dropped on a group.
             if !accepts {
                 set_drop_indicator(&row, &drop_indicator, None);
                 return gtk::gdk::DragAction::empty();
@@ -864,7 +871,7 @@ fn install_group_header_interactions(state: &State, group_id: &str, row: &gtk::L
                 return move_group(&state, dragged, &RowRef::Group(group_id.clone()), placement);
             }
             if payload.contains(':') {
-                return false;
+                return super::create_workspace_for_tab_in_group(&state, &payload, Some(&group_id));
             }
             move_workspace_to_header(&state, &payload, &group_id, placement)
         });

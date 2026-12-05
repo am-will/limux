@@ -235,10 +235,12 @@ pub(super) fn build_tab_button_from_label(
         });
     }
     {
+        let tab_id = tab_id.to_string();
+        let pane_id = internals.pane_id;
         let drop_indicator = internals.drop_indicator.clone();
         let tab_state = internals.tab_state.clone();
         drag_source.connect_drag_begin(move |source, _drag| {
-            set_tab_dragging(true);
+            set_tab_dragging(Some(TabDragPayload::new(pane_id, &tab_id)));
             if let Some((widget, bounds)) = source.widget().and_then(|widget| {
                 let parent = drop_indicator.parent()?;
                 let bounds = widget.compute_bounds(&parent)?;
@@ -258,7 +260,7 @@ pub(super) fn build_tab_button_from_label(
         let drop_indicator = internals.drop_indicator.clone();
         let content_overlay = internals.content_drop_overlay.clone();
         drag_source.connect_drag_end(move |_, _, _| {
-            set_tab_dragging(false);
+            set_tab_dragging(None);
             drop_indicator.set_visible(false);
             clear_content_drop_zone(&content_overlay);
         });
@@ -379,6 +381,34 @@ pub(super) fn show_tab_context_menu(
         });
     }
 
+    // Move to New Workspace
+    let can_promote =
+        (context.callbacks.can_promote_tab_to_workspace)(context.pane_outer.upcast_ref(), tab_id);
+    let promote_btn = gtk::Button::with_label("Move to New Workspace");
+    promote_btn.add_css_class("flat");
+    if !can_promote {
+        promote_btn.set_sensitive(false);
+        promote_btn.set_tooltip_text(Some("This tab is already the only tab in this workspace"));
+    } else {
+        let tid = tab_id.to_string();
+        let menu_ref = menu.downgrade();
+        let callbacks = context.callbacks.clone();
+        let pane_outer = context.pane_outer.downgrade();
+        promote_btn.connect_clicked(move |_| {
+            if let Some(menu) = menu_ref.upgrade() {
+                menu.popdown();
+            }
+            let tid = tid.clone();
+            let callbacks = callbacks.clone();
+            let pane_outer = pane_outer.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(pane_outer) = pane_outer.upgrade() {
+                    (callbacks.on_promote_tab_to_workspace)(pane_outer.upcast_ref(), &tid);
+                }
+            });
+        });
+    }
+
     // Pin / Unpin
     let is_pinned = context
         .tab_state
@@ -444,6 +474,7 @@ pub(super) fn show_tab_context_menu(
 
     menu_box.append(&unread_btn);
     menu_box.append(&rename_btn);
+    menu_box.append(&promote_btn);
     menu_box.append(&pin_btn);
     menu_box.append(&close_btn);
     menu.set_child(Some(&menu_box));

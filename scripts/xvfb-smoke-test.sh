@@ -477,7 +477,8 @@ for regression in \
   window::tab_move_tests::a_tab_moved_to_another_workspace_answers_to_its_original_ids \
   window::tab_move_tests::an_unscoped_surface_hint_is_resolved_once_across_workspaces \
   window::tab_move_tests::a_workspace_name_that_several_workspaces_share_is_rejected_with_their_ids \
-  window::tab_move_tests::a_surface_hidden_by_a_zoom_is_reported_not_found; do
+  window::tab_move_tests::a_surface_hidden_by_a_zoom_is_reported_not_found \
+  window::tab_move_tests::promoting_a_tab_creates_a_workspace_and_supports_target_groups; do
   timeout -k 5s 30s cargo test --locked $CARGO_FLAGS -p limux-host-linux "$regression" \
     -- --exact --ignored --test-threads=1 --nocapture
 done
