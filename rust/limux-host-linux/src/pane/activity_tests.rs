@@ -38,6 +38,8 @@ fn pane_callbacks(
         on_terminal_exited: Box::new(|_, _, _, _| {}),
         is_pane_visible: Box::new(|_| true),
         on_split_with_tab: Box::new(|_, _, _, _, _| {}),
+        can_promote_tab_to_workspace: Box::new(|_, _| false),
+        on_promote_tab_to_workspace: Box::new(|_, _| {}),
         current_config: Box::new(move || config.clone()),
         workspace_for_pane: Box::new(|_| None),
         control_socket_path: None,

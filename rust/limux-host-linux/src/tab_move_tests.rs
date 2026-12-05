@@ -447,3 +447,161 @@ fn a_workspace_name_that_several_workspaces_share_is_rejected_with_their_ids() {
     let window = state.borrow().window.clone();
     window.close();
 }
+
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
+    let temp = tempfile::tempdir().unwrap();
+    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        let path = temp.path().join(key);
+        std::fs::create_dir_all(&path).unwrap();
+        std::env::set_var(key, path);
+    }
+
+    crate::prepare_ghostty_runtime();
+    adw::init().unwrap();
+    crate::terminal::init_ghostty();
+    let app = adw::Application::builder()
+        .application_id("dev.limux.TabPromoteWorkspaceTest")
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    build_window(&app);
+    let state = CONTROL_STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    pump_until(std::time::Duration::from_millis(300), || false);
+
+    let source_pane = {
+        let s = state.borrow();
+        assert_eq!(s.workspaces.len(), 1);
+        find_leaf_pane(&s.workspaces[0].root, gtk::Orientation::Horizontal, true)
+    };
+    let sole_tab_id = tab_ids(&source_pane)[0].clone();
+    assert!(
+        !can_promote_tab_to_workspace(&state, &source_pane, &sole_tab_id),
+        "sole tab in a single-pane workspace should not be promotable"
+    );
+    assert!(!promote_tab_to_workspace(
+        &state,
+        &source_pane,
+        &sole_tab_id,
+        None
+    ));
+    assert_eq!(state.borrow().workspaces.len(), 1);
+
+    // Adding a second tab makes promotion available and keeps the original workspace intact.
+    pane::add_terminal_tab_to_pane(&source_pane);
+    let second_tab_id = pane::active_surface_summary(&source_pane).unwrap().tab_id;
+    assert_ne!(second_tab_id, sole_tab_id);
+    assert!(can_promote_tab_to_workspace(
+        &state,
+        &source_pane,
+        &second_tab_id
+    ));
+    assert!(promote_tab_to_workspace(
+        &state,
+        &source_pane,
+        &second_tab_id,
+        None
+    ));
+    pump_until(std::time::Duration::from_secs(2), || {
+        state.borrow().workspaces.len() == 2
+    });
+    assert_eq!(state.borrow().workspaces.len(), 2);
+    assert_eq!(tab_ids(&source_pane), vec![sole_tab_id.clone()]);
+    let promoted_pane = {
+        let s = state.borrow();
+        let active = s.active_workspace().unwrap();
+        find_leaf_pane(&active.root, gtk::Orientation::Horizontal, true)
+    };
+    pump_until(std::time::Duration::from_secs(2), || {
+        tab_ids(&promoted_pane).contains(&second_tab_id)
+    });
+    assert_eq!(tab_ids(&promoted_pane), vec![second_tab_id.clone()]);
+
+    // Dropping a tab onto a workspace group header promotes it directly into that group.
+    let group_id = sidebar_groups::create_group(&state, Some("Backend"), None, &[]).unwrap();
+    pane::add_terminal_tab_to_pane(&source_pane);
+    let third = pane::active_surface_summary(&source_pane).unwrap();
+    let payload = format!("{}:{}", third.pane_id, third.tab_id);
+    assert!(create_workspace_for_tab_in_group(
+        &state,
+        &payload,
+        Some(&group_id)
+    ));
+    pump_until(std::time::Duration::from_secs(2), || {
+        state.borrow().workspaces.len() == 3
+    });
+    let (grouped_ws_id, grouped_pane) = {
+        let s = state.borrow();
+        let active = s.active_workspace().unwrap();
+        (
+            active.id.clone(),
+            find_leaf_pane(&active.root, gtk::Orientation::Horizontal, true),
+        )
+    };
+    pump_until(std::time::Duration::from_secs(2), || {
+        tab_ids(&grouped_pane).contains(&third.tab_id)
+    });
+    assert_eq!(tab_ids(&grouped_pane), vec![third.tab_id]);
+    assert!(
+        state
+            .borrow()
+            .sidebar
+            .group(&group_id)
+            .unwrap()
+            .members()
+            .contains(&grouped_ws_id),
+        "promoted workspace should be placed inside the target group"
+    );
+
+    // A single tab inside a split pane is promotable and collapses its source pane cleanly.
+    select_workspace_by_index(&state, 0);
+    let source_ws_id = state.borrow().workspaces[0].id.clone();
+    split_pane(
+        &state,
+        &source_ws_id,
+        &source_pane,
+        gtk::Orientation::Horizontal,
+        SplitPaneOptions {
+            initial_state: None,
+            skip_default_tab: false,
+            inherit_active_directory: false,
+            new_pane_first: false,
+            persist: false,
+            suppress_initial_autostart: true,
+        },
+    );
+    pump_until(std::time::Duration::from_millis(300), || {
+        !state.borrow().workspaces[0]
+            .split_container
+            .is_single_pane()
+    });
+    let right_pane = {
+        let s = state.borrow();
+        find_leaf_pane(&s.workspaces[0].root, gtk::Orientation::Horizontal, false)
+    };
+    let split_tab_id = tab_ids(&right_pane)[0].clone();
+    assert!(can_promote_tab_to_workspace(
+        &state,
+        &right_pane,
+        &split_tab_id
+    ));
+    assert!(promote_tab_to_workspace(
+        &state,
+        &right_pane,
+        &split_tab_id,
+        None
+    ));
+    pump_until(std::time::Duration::from_secs(2), || {
+        state.borrow().workspaces.len() == 4
+            && state.borrow().workspaces[0]
+                .split_container
+                .is_single_pane()
+    });
+    assert_eq!(state.borrow().workspaces.len(), 4);
+    assert!(state.borrow().workspaces[0]
+        .split_container
+        .is_single_pane());
+
+    let window = state.borrow().window.clone();
+    window.close();
+}
