@@ -140,6 +140,7 @@ screen readback, bridge routing, generated `AGENTS.md`, and session restart.
 Useful references:
 
 - Roadmap/current bridge status: `docs/cmux-parity-plan.md`
+- Ghostty fork branch, patch ledger, and sync workflow: `docs/ghostty-fork.md`
 - Maintainability rules: `docs/maintainability.md`
 - User guides: `README.md` and `docs/` (`install.md`, `usage.md`, `agents.md`)
 - CLI usage: `docs/agents.md` and `./target/debug/limux-cli --help`
