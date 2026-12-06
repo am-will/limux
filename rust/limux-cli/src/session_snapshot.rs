@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "linux", test))]
 use crate::agent_hooks::{
     filter_allowed_environment, launch_record_from_process, now_seconds, tab_identity,
-    AgentHookSessionRecord, AgentHookSessionStore,
+    AgentHookSessionRecord, AgentHookSessionStore, SnapshotOutcome,
 };
 
 #[cfg(any(target_os = "linux", test))]
@@ -370,18 +370,27 @@ fn snapshot_from_probes(
             Some(&proc_env),
         );
 
-        let superseded = if options.dry_run {
-            Vec::new()
-        } else {
-            store.upsert_snapshot(AgentHookSessionRecord {
-                session_id: session_id.clone(),
-                workspace_id: candidate.workspace_id.clone(),
-                surface_id: candidate.surface_id.clone(),
-                cwd: candidate.probe.cwd.clone(),
-                pid: Some(candidate.probe.pid),
-                launch_command,
-                updated_at: now_seconds(),
-            })?
+        let record = AgentHookSessionRecord {
+            session_id: session_id.clone(),
+            workspace_id: candidate.workspace_id.clone(),
+            surface_id: candidate.surface_id.clone(),
+            cwd: candidate.probe.cwd.clone(),
+            pid: Some(candidate.probe.pid),
+            launch_command,
+            updated_at: now_seconds(),
+        };
+        let SnapshotOutcome::Recorded(superseded) =
+            store.upsert_snapshot(record, options.dry_run)?
+        else {
+            skipped.push(SkippedProcess {
+                agent: candidate.kind.store_name().to_string(),
+                pid: candidate.probe.pid,
+                workspace_id: candidate.workspace_id,
+                surface_id: candidate.surface_id,
+                cwd: candidate.probe.cwd,
+                reason: "ended".to_string(),
+            });
+            continue;
         };
 
         captured.push(SnapshottedSession {
