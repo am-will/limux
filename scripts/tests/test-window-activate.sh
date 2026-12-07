@@ -95,7 +95,7 @@ cli() { "$CLI" --socket "$SOCKET" --json --id-format both "$@"; }
 WINDOW=""
 for _ in $(seq 1 450); do
   kill -0 "$HOST_PID" || { echo "Host exited during startup"; exit 1; }
-  WINDOW="$(xdotool search --all --onlyvisible --pid "$HOST_PID" --name '^Limux' 2>/dev/null | head -1 || true)"
+  WINDOW="$(xdotool search --all --onlyvisible --pid "$HOST_PID" --name '^Limux$' 2>/dev/null | head -1 || true)"
   if [ -n "$WINDOW" ] && cli identify >"$RUN_DIR/ready.json" 2>/dev/null \
     && jq -e '.focused.name == "Workspace 2" and .focused.surface_id == "2:second-2"' \
       "$RUN_DIR/ready.json" >/dev/null; then break; fi
@@ -113,21 +113,21 @@ snapshot() {
   done
   cli identify | jq -Sc '.focused | {workspace_id, pane_id, surface_id}'
 }
-windows() { xdotool search --name '^Limux' | sort -n; }
+windows() { xdotool search --onlyvisible --name '^Limux$' | sort -n; }
 snapshot >"$RUN_DIR/before.json"
 windows >"$RUN_DIR/before.windows"
 [ "$(wc -l <"$RUN_DIR/before.windows")" -eq 1 ]
 timeout 5s xdotool windowminimize --sync "$WINDOW"
-if xdotool search --onlyvisible --name '^Limux' | grep -Fx "$WINDOW" >/dev/null; then
+if xdotool search --onlyvisible --name '^Limux$' | grep -Fx "$WINDOW" >/dev/null; then
   echo 'FAIL: test window was not minimized'
   exit 1
 fi
 cli activate | jq -e '.presented == true' >/dev/null
 for _ in $(seq 1 50); do
-  if xdotool search --onlyvisible --name '^Limux' | grep -Fx "$WINDOW" >/dev/null; then break; fi
+  if xdotool search --onlyvisible --name '^Limux$' | grep -Fx "$WINDOW" >/dev/null; then break; fi
   sleep 0.1
 done
-xdotool search --onlyvisible --name '^Limux' | grep -Fx "$WINDOW" >/dev/null
+xdotool search --onlyvisible --name '^Limux$' | grep -Fx "$WINDOW" >/dev/null
 [ "$("$CLI" --socket "$SOCKET" activate)" = OK ]
 snapshot >"$RUN_DIR/after.json"
 diff -u "$RUN_DIR/before.json" "$RUN_DIR/after.json"
