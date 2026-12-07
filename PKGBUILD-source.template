@@ -57,6 +57,10 @@ package() {
     cp -a ghostty/zig-out/share/ghostty/. "$pkgdir/usr/share/limux/ghostty/"
     install -Dm644 ghostty/zig-out/share/terminfo/x/xterm-ghostty \
         "$pkgdir/usr/share/limux/terminfo/x/xterm-ghostty"
+    if [ -f ghostty/zig-out/share/terminfo/g/ghostty ]; then
+        install -Dm644 ghostty/zig-out/share/terminfo/g/ghostty \
+            "$pkgdir/usr/share/limux/terminfo/g/ghostty"
+    fi
     install -Dm755 scripts/install-apparmor-profile.sh \
         "$pkgdir/usr/share/limux/install-apparmor-profile.sh"
 

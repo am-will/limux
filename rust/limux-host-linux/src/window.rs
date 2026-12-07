@@ -160,6 +160,8 @@ pub(crate) struct AppState {
     _desktop_notification_token_signal: Option<gio::SignalSubscription>,
     _desktop_notification_action_signal: Option<gio::SignalSubscription>,
     _desktop_notification_closed_signal: Option<gio::SignalSubscription>,
+    _gtk_decoration_layout_signal: Option<glib::SignalHandlerId>,
+    compositor_provides_decorations: bool,
     control_server: Option<crate::control_bridge::ControlServerHandle>,
 }
 
@@ -1802,6 +1804,64 @@ fn compositor_provides_decorations() -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowControlsVisibility {
+    minimize: bool,
+    maximize: bool,
+    close: bool,
+}
+
+/// Resolve which CSD window control buttons should be visible.
+///
+/// KWin server-side decorations and `WindowControlsSide::Hidden` hide all
+/// three buttons. Otherwise we honor `gtk-decoration-layout` (for example,
+/// Omarchy sets `button-layout = ':'`, hiding all three automatically on
+/// Hyprland, while stock GNOME sets `:close`).
+fn resolve_window_controls_visibility(
+    compositor_provides_decorations: bool,
+    controls_side: app_config::WindowControlsSide,
+    decoration_layout: Option<&str>,
+) -> WindowControlsVisibility {
+    if compositor_provides_decorations || controls_side == app_config::WindowControlsSide::Hidden {
+        return WindowControlsVisibility {
+            minimize: false,
+            maximize: false,
+            close: false,
+        };
+    }
+
+    let Some(layout) = decoration_layout else {
+        return WindowControlsVisibility {
+            minimize: true,
+            maximize: true,
+            close: true,
+        };
+    };
+    let mut minimize = false;
+    let mut maximize = false;
+    let mut close = false;
+    for side in layout.split(':') {
+        for token in side.split(',') {
+            match token.trim() {
+                "minimize" => minimize = true,
+                "maximize" => maximize = true,
+                "close" => close = true,
+                _ => {}
+            }
+        }
+    }
+    WindowControlsVisibility {
+        minimize,
+        maximize,
+        close,
+    }
+}
+
+fn current_gtk_decoration_layout(display: &gtk::gdk::Display) -> Option<String> {
+    let settings = gtk::Settings::for_display(display);
+    settings.gtk_decoration_layout().map(|s| s.to_string())
+}
+
 fn app_css(background_opacity: f64, config: &app_config::AppConfig) -> String {
     let ssd_css = if compositor_provides_decorations() {
         SSD_CSS
@@ -1819,7 +1879,14 @@ fn app_css(background_opacity: f64, config: &app_config::AppConfig) -> String {
             .then(|| config.appearance.unread_color.css_color());
             (
                 bg_rgb,
-                crate::omarchy_theme::build_omarchy_css(palette.as_ref(), unread_override),
+                crate::omarchy_theme::build_omarchy_css_with_options(
+                    palette.as_ref(),
+                    crate::omarchy_theme::OmarchyCssOptions {
+                        unread_color_override: unread_override,
+                        background_opacity,
+                        glassy: crate::omarchy_theme::is_omarchy_glassy(),
+                    },
+                ),
             )
         } else {
             (CONTENT_BACKGROUND_RGB, String::new())
@@ -1922,10 +1989,10 @@ pub fn build_window(app: &adw::Application) {
         }
     }
 
-    let title = format!("Limux v{}", crate::VERSION);
+    let title = "Limux";
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title(&title)
+        .title(title)
         .default_width(1400)
         .default_height(900)
         .build();
@@ -2052,13 +2119,17 @@ pub fn build_window(app: &adw::Application) {
     }
 
     // KWin draws the window controls after we request server decorations below.
-    // Keep the app's workspace controls without duplicating compositor chrome.
+    // On compositors like Hyprland/Omarchy, `gtk-decoration-layout` (e.g. ":")
+    // or `WindowControlsSide::Hidden` hides CSD window controls automatically.
     let compositor_provides_decorations = compositor_provides_decorations();
-    if compositor_provides_decorations {
-        minimize_btn.set_visible(false);
-        maximize_btn.set_visible(false);
-        close_btn.set_visible(false);
-    }
+    let initial_controls_visibility = resolve_window_controls_visibility(
+        compositor_provides_decorations,
+        config.borrow().interface.window_controls_side,
+        current_gtk_decoration_layout(&display).as_deref(),
+    );
+    minimize_btn.set_visible(initial_controls_visibility.minimize);
+    maximize_btn.set_visible(initial_controls_visibility.maximize);
+    close_btn.set_visible(initial_controls_visibility.close);
 
     let header = gtk::WindowHandle::builder().child(&top_bar_content).build();
 
@@ -2247,6 +2318,8 @@ pub fn build_window(app: &adw::Application) {
         _desktop_notification_token_signal: None,
         _desktop_notification_action_signal: None,
         _desktop_notification_closed_signal: None,
+        _gtk_decoration_layout_signal: None,
+        compositor_provides_decorations,
         control_server: None,
     }));
     CONTROL_STATE.with(|slot| {
@@ -2346,6 +2419,34 @@ pub fn build_window(app: &adw::Application) {
             glib::ControlFlow::Continue
         });
         state.borrow_mut()._reload_signal = source_id;
+    }
+    {
+        let weak_state = Rc::downgrade(&state);
+        crate::terminal::set_on_config_reloaded(Some(Rc::new(move || {
+            let Some(state) = weak_state.upgrade() else {
+                return;
+            };
+            let (config_snapshot, window) = {
+                let s = state.borrow();
+                let cfg = s.config.borrow().clone();
+                (cfg, s.window.clone())
+            };
+            let background_opacity =
+                sanitize_background_opacity(crate::terminal::ghostty_background_opacity());
+            apply_window_background_class(&window, background_opacity);
+            reload_app_css(&state, &config_snapshot);
+        })));
+    }
+    {
+        let weak_state = Rc::downgrade(&state);
+        let gtk_settings = gtk::Settings::for_display(&display);
+        let signal_id = gtk_settings.connect_gtk_decoration_layout_notify(move |_| {
+            let Some(state) = weak_state.upgrade() else {
+                return;
+            };
+            apply_top_bar_mode(&state);
+        });
+        state.borrow_mut()._gtk_decoration_layout_signal = Some(signal_id);
     }
     connect_portal_appearance_watch_async(
         gnome_interface_settings.clone(),
@@ -2656,6 +2757,12 @@ pub fn build_window(app: &adw::Application) {
             if let Some(signal_source) = state.borrow_mut()._reload_signal.take() {
                 signal_source.remove();
             }
+            if let Some(signal_id) = state.borrow_mut()._gtk_decoration_layout_signal.take() {
+                if let Some(display) = gtk::gdk::Display::default() {
+                    gtk::Settings::for_display(&display).disconnect(signal_id);
+                }
+            }
+            crate::terminal::set_on_config_reloaded(None);
             let split_containers: Vec<_> = state
                 .borrow()
                 .workspaces
@@ -4200,7 +4307,14 @@ pub(crate) fn apply_top_bar_mode(state: &State) {
 /// collapsed-sidebar layout when the leading pane is momentarily missing during
 /// a workspace rebuild; the retry runs with `false` so it can never loop.
 fn apply_top_bar_mode_impl(state: &State, allow_retry: bool) {
-    let (show_top_bar, controls_side, show_workspace_indicators, sidebar_visible_now, widgets) = {
+    let (
+        show_top_bar,
+        controls_side,
+        controls_visibility,
+        show_workspace_indicators,
+        sidebar_visible_now,
+        widgets,
+    ) = {
         let s = state.borrow();
         let config = s.config.borrow();
         let (
@@ -4242,6 +4356,13 @@ fn apply_top_bar_mode_impl(state: &State, allow_retry: bool) {
             sidebar_header_handle: s.sidebar_header_handle.clone(),
             sidebar_drag_area: s.sidebar_drag_area.clone(),
         };
+        let decoration_layout = gtk::gdk::Display::default()
+            .and_then(|display| current_gtk_decoration_layout(&display));
+        let controls_visibility = resolve_window_controls_visibility(
+            s.compositor_provides_decorations,
+            config.interface.window_controls_side,
+            decoration_layout.as_deref(),
+        );
         (
             top_bar_should_be_visible(
                 config.interface.show_top_bar,
@@ -4249,6 +4370,7 @@ fn apply_top_bar_mode_impl(state: &State, allow_retry: bool) {
                 gtk::prelude::GtkWindowExt::is_fullscreen(&s.window),
             ),
             config.interface.window_controls_side,
+            controls_visibility,
             config.interface.show_workspace_indicators,
             // Just the widget's visible property — the paned position can be
             // stale during animations or startup; we don't want to misclassify
@@ -4257,6 +4379,16 @@ fn apply_top_bar_mode_impl(state: &State, allow_retry: bool) {
             widgets,
         )
     };
+
+    if widgets.minimize.get_visible() != controls_visibility.minimize {
+        widgets.minimize.set_visible(controls_visibility.minimize);
+    }
+    if widgets.maximize.get_visible() != controls_visibility.maximize {
+        widgets.maximize.set_visible(controls_visibility.maximize);
+    }
+    if widgets.close.get_visible() != controls_visibility.close {
+        widgets.close.set_visible(controls_visibility.close);
+    }
 
     {
         let s = state.borrow();
@@ -4355,7 +4487,9 @@ fn toolbar_layout_matches(
 ) -> bool {
     let first: &gtk::Widget = match controls_side {
         app_config::WindowControlsSide::Left => widgets.close.upcast_ref(),
-        app_config::WindowControlsSide::Right => widgets.dock.upcast_ref(),
+        app_config::WindowControlsSide::Right | app_config::WindowControlsSide::Hidden => {
+            widgets.dock.upcast_ref()
+        }
     };
     let parent: &gtk::Widget = toolbar.upcast_ref();
     toolbar.first_child().as_ref() == Some(first)
@@ -4388,7 +4522,7 @@ fn layout_top_bar_visible(w: &TopBarWidgets, controls_side: app_config::WindowCo
             w.minimize.insert_after(&w.content, Some(&w.close));
             w.maximize.insert_after(&w.content, Some(&w.minimize));
         }
-        app_config::WindowControlsSide::Right => {
+        app_config::WindowControlsSide::Right | app_config::WindowControlsSide::Hidden => {
             w.content.append(&w.minimize);
             w.content.append(&w.maximize);
             w.content.append(&w.close);
@@ -4423,7 +4557,7 @@ fn layout_sidebar_header(w: &TopBarWidgets, controls_side: app_config::WindowCon
             w.sidebar_header.append(&w.new_ws);
             w.sidebar_header.append(&w.open_folder);
         }
-        app_config::WindowControlsSide::Right => {
+        app_config::WindowControlsSide::Right | app_config::WindowControlsSide::Hidden => {
             // dock | settings | + | folder || spacer || min | max | close
             w.sidebar_header.append(&w.dock);
             w.sidebar_header.append(&w.settings);
@@ -11171,6 +11305,66 @@ mod tests {
         super::record_pane_focus_history(&mut current, &mut last, "ws-1", 2, cur2);
         assert_eq!(current.get("ws-1"), Some(&2));
         assert_eq!(last.get("ws-1"), Some(&1));
+    }
+
+    #[test]
+    fn window_controls_visibility_honors_ssd_hidden_and_gtk_decoration_layout() {
+        use super::{resolve_window_controls_visibility, WindowControlsVisibility};
+        use crate::app_config::WindowControlsSide;
+
+        // KWin SSD and explicit Hidden always hide all three buttons.
+        assert_eq!(
+            resolve_window_controls_visibility(
+                true,
+                WindowControlsSide::Right,
+                Some("menu:minimize,maximize,close")
+            ),
+            WindowControlsVisibility {
+                minimize: false,
+                maximize: false,
+                close: false,
+            }
+        );
+        assert_eq!(
+            resolve_window_controls_visibility(
+                false,
+                WindowControlsSide::Hidden,
+                Some("menu:minimize,maximize,close")
+            ),
+            WindowControlsVisibility {
+                minimize: false,
+                maximize: false,
+                close: false,
+            }
+        );
+
+        // Omarchy / Hyprland sets button-layout to ":" -> hide all buttons automatically.
+        assert_eq!(
+            resolve_window_controls_visibility(false, WindowControlsSide::Right, Some(":")),
+            WindowControlsVisibility {
+                minimize: false,
+                maximize: false,
+                close: false,
+            }
+        );
+
+        // Stock GNOME ":close" shows only close; missing layout defaults to all three.
+        assert_eq!(
+            resolve_window_controls_visibility(false, WindowControlsSide::Right, Some(":close")),
+            WindowControlsVisibility {
+                minimize: false,
+                maximize: false,
+                close: true,
+            }
+        );
+        assert_eq!(
+            resolve_window_controls_visibility(false, WindowControlsSide::Left, None),
+            WindowControlsVisibility {
+                minimize: true,
+                maximize: true,
+                close: true,
+            }
+        );
     }
 
     #[test]

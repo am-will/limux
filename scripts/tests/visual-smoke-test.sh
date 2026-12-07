@@ -96,7 +96,7 @@ cli() { "$CLI" --socket "$LIMUX_SOCKET" --json --id-format both "$@"; }
 wait_window() {
   for _ in $(seq 1 300); do
     kill -0 "$HOST_PID" 2>/dev/null || { echo "FAIL: Limux host exited during startup"; return 1; }
-    WINDOW="$(xdotool search --all --onlyvisible --pid "$HOST_PID" --name '^Limux v' 2>/dev/null | head -1 || true)"
+    WINDOW="$(xdotool search --all --onlyvisible --pid "$HOST_PID" --name '^Limux' 2>/dev/null | head -1 || true)"
     if [ -n "$WINDOW" ] && cli identify >"$LOG_DIR/identify.json" 2>/dev/null; then return 0; fi
     sleep 0.1
   done

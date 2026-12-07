@@ -104,7 +104,7 @@ HOST_PID=$!
 WINDOW=""
 for _ in $(seq 1 450); do
   kill -0 "$HOST_PID" || { echo "Host exited during startup"; exit 1; }
-  WINDOW="$(xdotool search --all --onlyvisible --pid "$HOST_PID" --name '^Limux v' 2>/dev/null | head -1 || true)"
+  WINDOW="$(xdotool search --all --onlyvisible --pid "$HOST_PID" --name '^Limux' 2>/dev/null | head -1 || true)"
   if [ -n "$WINDOW" ] && cli --json identify >"$RUN_DIR/ready.json" 2>/dev/null \
     && jq -e '.focused.name == "Other" and .focused.surface_ref == "surface:1:other"' \
       "$RUN_DIR/ready.json" >/dev/null; then break; fi

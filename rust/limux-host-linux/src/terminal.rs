@@ -76,6 +76,17 @@ type VoidCallback = dyn Fn();
 type WidgetCallback = dyn Fn(&gtk::Widget);
 type IdentityCallback = dyn Fn() -> TerminalIdentity;
 
+thread_local! {
+    static CONFIG_RELOADED_CALLBACK: RefCell<Option<Rc<VoidCallback>>> =
+        const { RefCell::new(None) };
+}
+
+pub fn set_on_config_reloaded(cb: Option<Rc<VoidCallback>>) {
+    CONFIG_RELOADED_CALLBACK.with(|slot| {
+        *slot.borrow_mut() = cb;
+    });
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkOpenRequest {
     Configured,
@@ -2008,6 +2019,12 @@ unsafe extern "C" fn ghostty_action_cb(
             unsafe {
                 ghostty_config_free(config);
             }
+            glib::idle_add_local_once(|| {
+                let cb = CONFIG_RELOADED_CALLBACK.with(|slot| slot.borrow().clone());
+                if let Some(cb) = cb {
+                    cb();
+                }
+            });
             true
         }
         _ => false,

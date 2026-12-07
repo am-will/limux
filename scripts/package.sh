@@ -452,6 +452,7 @@ copy_ghostty_terminfo_entries "$GHOSTTY_TERMINFO_DIR" "$TARBALL_STAGE/share/limu
 install -m755 "$ROOT_DIR/scripts/install-apparmor-profile.sh" "$TARBALL_STAGE/share/limux/install-apparmor-profile.sh"
 cp "$DESKTOP_FILE" "$TARBALL_STAGE/share/applications/dev.limux.linux.desktop"
 cp "$METADATA_FILE" "$TARBALL_STAGE/share/metainfo/dev.limux.linux.metainfo.xml"
+cp "$ROOT_DIR/LICENSE" "$TARBALL_STAGE/LICENSE"
 
 if [ -d "$ICONS_DIR/hicolor" ]; then
     cp -r "$ICONS_DIR/hicolor/scalable" "$TARBALL_STAGE/share/icons/hicolor/" 2>/dev/null || true

@@ -52,6 +52,7 @@ pub enum WindowControlsSide {
     Left,
     #[default]
     Right,
+    Hidden,
 }
 
 impl WindowControlsSide {
@@ -59,6 +60,7 @@ impl WindowControlsSide {
         match self {
             Self::Left => "left",
             Self::Right => "right",
+            Self::Hidden => "hidden",
         }
     }
 
@@ -66,6 +68,7 @@ impl WindowControlsSide {
         match s {
             "left" => Some(Self::Left),
             "right" => Some(Self::Right),
+            "hidden" => Some(Self::Hidden),
             _ => None,
         }
     }
