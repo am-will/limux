@@ -1230,7 +1230,7 @@ mod tests {
             switch.set_active(false);
             assert!(switch.is_active(), "{title} retained a rejected setting");
         }
-        let dropdown = find_control(&page, "Window controls side")
+        let dropdown = find_control(&page, "Window controls")
             .expect("settings control")
             .downcast::<gtk::DropDown>()
             .expect("dropdown");
