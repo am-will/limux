@@ -2086,7 +2086,7 @@ fn spawn_xdg_open(url: &str) {
     }
 }
 
-fn open_url_in_external_browser(url: &str) {
+pub(crate) fn open_url_in_external_browser(url: &str) {
     if !link_uri::is_safe_external_url(url) {
         eprintln!("limux: refusing to open URL with unrecognized scheme: {url}");
         return;

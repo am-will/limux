@@ -70,6 +70,7 @@ pub(super) fn surface_created() {
 
 pub(super) fn argv(
     startup_command: Option<&str>,
+    startup_argv: Option<&[String]>,
     extra_env: &[(String, String)],
 ) -> Result<Vec<CString>, NulError> {
     COMMANDS.with_borrow(|commands| {
@@ -96,17 +97,21 @@ pub(super) fn argv(
         );
         names.extend(extra_env.iter().map(|(key, _)| key.clone()));
         names.extend(commands.env_names.iter().cloned());
-        build_argv(commands.selected(startup_command), names)
-            .into_iter()
-            .map(CString::new)
-            .collect()
+        if let Some(direct) = startup_argv.filter(|args| !args.is_empty()) {
+            build_direct_argv(direct, names)
+        } else {
+            build_argv(commands.selected(startup_command), names)
+        }
+        .into_iter()
+        .map(CString::new)
+        .collect()
     })
 }
 
-fn build_argv(command: Option<&str>, mut names: Vec<String>) -> Vec<String> {
+fn build_host_spawn_prefix(mut names: Vec<String>) -> Vec<String> {
     names.sort_unstable();
     names.dedup();
-    let mut argv = vec![
+    vec![
         "/app/bin/host-spawn".to_string(),
         "--pty".to_string(),
         format!("--env={}", names.join(",")),
@@ -114,7 +119,17 @@ fn build_argv(command: Option<&str>, mut names: Vec<String>) -> Vec<String> {
         // host entry, without requiring a native Ghostty installation.
         "/usr/bin/env".to_string(),
         "TERM=xterm-256color".to_string(),
-    ];
+    ]
+}
+
+fn build_direct_argv(direct: &[String], names: Vec<String>) -> Vec<String> {
+    let mut argv = build_host_spawn_prefix(names);
+    argv.extend(direct.iter().cloned());
+    argv
+}
+
+fn build_argv(command: Option<&str>, names: Vec<String>) -> Vec<String> {
+    let mut argv = build_host_spawn_prefix(names);
     match command.map(|command| command.trim_matches(' ')) {
         Some(command) if command.starts_with("direct:") => {
             // Ghostty's direct: syntax splits on spaces without shell expansion.
@@ -190,7 +205,18 @@ mod tests {
 
     #[test]
     fn invalid_command_is_reported_instead_of_panicking() {
-        assert!(super::argv(Some("printf\0bad"), &[]).is_err());
+        assert!(super::argv(Some("printf\0bad"), None, &[]).is_err());
+    }
+
+    #[test]
+    fn direct_argv_forwards_arguments_verbatim_without_shell_wrapping() {
+        let direct = vec!["btop".to_string(), "--utf-force".to_string()];
+        let argv = super::argv(None, Some(&direct), &[]).unwrap();
+        let strings: Vec<_> = argv
+            .iter()
+            .map(|arg| arg.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(&strings[5..], ["btop", "--utf-force"]);
     }
 
     #[test]
@@ -198,7 +224,7 @@ mod tests {
         super::load_config(
             "env = EDITOR=nvim\nenv = FOO=a b \"$HOME\"=done\nenv = PATH=/custom/bin\n",
         );
-        let argv = super::argv(None, &[]).unwrap();
+        let argv = super::argv(None, None, &[]).unwrap();
         let names = argv[2].to_str().unwrap().strip_prefix("--env=").unwrap();
         let names: Vec<_> = names.split(',').collect();
         for key in ["EDITOR", "FOO", "PATH"] {
@@ -206,7 +232,7 @@ mod tests {
         }
         assert!(!names.iter().any(|key| key.contains('=')));
         super::load_config("env = \n");
-        let argv = super::argv(None, &[]).unwrap();
+        let argv = super::argv(None, None, &[]).unwrap();
         assert!(!argv[2].to_str().unwrap().contains("EDITOR"));
     }
 
@@ -216,7 +242,7 @@ mod tests {
         super::config_unavailable();
         for startup in [None, Some("exit 48")] {
             assert!(super::wait_after_command(startup));
-            let argv = super::argv(startup, &[]).unwrap();
+            let argv = super::argv(startup, None, &[]).unwrap();
             assert_eq!(argv[0].to_str().unwrap(), "/bin/sh");
             assert_eq!(argv[1].to_str().unwrap(), "-c");
             let output = std::process::Command::new(argv[0].to_str().unwrap())

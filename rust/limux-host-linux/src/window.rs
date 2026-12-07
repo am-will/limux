@@ -34,6 +34,7 @@ mod gui_hooks;
 mod navigation_notifications;
 mod session_persistence;
 mod sidebar_groups;
+mod standalone_terminal;
 pub(crate) use navigation_notifications::find_gl_area;
 use navigation_notifications::*;
 pub(crate) use session_persistence::request_session_save;
@@ -1852,7 +1853,20 @@ fn reload_app_css(state: &State, config: &app_config::AppConfig) {
 // Window construction
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub fn build_window(app: &adw::Application) {
+    build_window_with_options(app, &crate::launch_options::LaunchOptions::default());
+}
+
+pub(crate) fn build_window_with_options(
+    app: &adw::Application,
+    launch: &crate::launch_options::LaunchOptions,
+) {
+    if launch.is_standalone_terminal() {
+        standalone_terminal::build_standalone_terminal_window(app, launch);
+        return;
+    }
+
     let display = gtk::gdk::Display::default().expect("display");
     let gnome_interface_settings = gnome_interface_settings();
     let portal_color_scheme_preference = Rc::new(Cell::new(PortalColorSchemePreference::Unknown));
@@ -2682,10 +2696,11 @@ pub fn build_window(app: &adw::Application) {
         Err(error) => Some(error),
     };
 
+    let initial_working_directory = launch.working_directory.as_deref();
     match crate::session_store::SessionStore::load() {
         Ok((store, loaded)) => {
             state.borrow_mut().session_store = Ok(Some(store));
-            apply_loaded_session(&state, loaded);
+            apply_loaded_session(&state, loaded, initial_working_directory);
         }
         Err(error) => {
             eprintln!("limux: failed to open session storage: {error}");
@@ -2694,7 +2709,7 @@ pub fn build_window(app: &adw::Application) {
                     // This is the snapshot we actually show, not a new disk
                     // baseline adopted after the user has begun making edits.
                     state.borrow_mut().session_store = Ok(Some(store));
-                    apply_loaded_session(&state, loaded);
+                    apply_loaded_session(&state, loaded, initial_working_directory);
                 }
                 Err(retry_error) => {
                     state.borrow_mut().session_store = Err(format!(
@@ -2703,7 +2718,7 @@ pub fn build_window(app: &adw::Application) {
                     // No store, nothing is saved: dedup in memory only.
                     let mut loaded = layout_state::load_session();
                     layout_state::dedup_tab_ids(&mut loaded.state);
-                    apply_loaded_session(&state, loaded);
+                    apply_loaded_session(&state, loaded, initial_working_directory);
                 }
             }
         }

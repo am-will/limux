@@ -442,7 +442,11 @@ pub(super) fn stop_session_saves_for_shutdown(state: &State) {
     }
 }
 
-pub(super) fn apply_loaded_session(state: &State, mut loaded: LoadedSession) {
+pub(super) fn apply_loaded_session(
+    state: &State,
+    mut loaded: LoadedSession,
+    initial_working_directory: Option<&Path>,
+) {
     suspend_persistence(state, true);
 
     apply_top_bar_state_immediately(state, loaded.state.top_bar_visible);
@@ -455,8 +459,9 @@ pub(super) fn apply_loaded_session(state: &State, mut loaded: LoadedSession) {
             add_restored_workspace_from_state(state, workspace);
         }
     } else {
+        let home_dir = dirs::home_dir();
         let workspace = initial_workspace_state(
-            dirs::home_dir().as_deref(),
+            initial_working_directory.or(home_dir.as_deref()),
             std::env::current_dir().ok().as_deref(),
         );
         add_restored_workspace_from_state(state, &workspace);
