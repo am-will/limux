@@ -13,6 +13,9 @@ permissions:
 jobs:
   comment:
     if: github.event.workflow_run.event == 'pull_request' || github.event.workflow_run.event == 'workflow_dispatch'
+    concurrency:
+      group: visual-smoke-comment-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ github.event.workflow_run.head_branch || github.event.workflow_run.id }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Comment with the visual gallery link
@@ -89,12 +92,16 @@ jobs:
             const captureStep = visualJob?.steps?.find(step => step.name === captureStepName);
             const status = captureStep?.conclusion || 'not reported';
             const artifactUrl = `https://github.com/${owner}/${repo}/actions/runs/${run.id}/artifacts/${artifact.id}`;
-            const marker = `<!-- limux-visual-smoke:${sourceSha} -->`;
+            const marker = '<!-- limux-visual-smoke -->';
+            const legacyMarkerPrefix = '<!-- limux-visual-smoke:';
             const body = `${marker}\nLimux visual smoke for \`${sourceSha}\`: **${status}**. [Download the screenshots and open the included HTML gallery](${artifactUrl}). [Workflow run](${run.html_url}).`;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner, repo, issue_number: pullNumber, per_page: 100,
             });
-            const existing = comments.find(comment => comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker));
+            const existing = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' &&
+              (comment.body?.includes(marker) || comment.body?.includes(legacyMarkerPrefix))
+            );
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
               core.info(`Updated the visual-smoke comment for PR #${pullNumber}.`);
