@@ -52,6 +52,7 @@ struct GhosttyState {
 unsafe impl Send for GhosttyState {}
 unsafe impl Sync for GhosttyState {}
 
+static GHOSTTY_LIB_INIT: OnceLock<()> = OnceLock::new();
 static GHOSTTY: OnceLock<GhosttyState> = OnceLock::new();
 static CURRENT_COLOR_SCHEME: AtomicI32 = AtomicI32::new(GHOSTTY_COLOR_SCHEME_LIGHT);
 static CURRENT_SCROLLBAR_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -988,7 +989,7 @@ fn load_ghostty_config_with_font(
 
     unsafe {
         let mut config = ghostty_config_new();
-        unbind_unsupported_default_keybinds(config);
+        preload_limux_ghostty_defaults(config);
         ghostty_config_load_default_files(config);
         ghostty_config_load_recursive_files(config);
         let mut base_contents = serialized_config(config);
@@ -998,7 +999,7 @@ fn load_ghostty_config_with_font(
             if let Some(omarchy_overlay) = crate::omarchy_theme::load_ghostty_theme_overlay() {
                 ghostty_config_free(config);
                 config = ghostty_config_new();
-                unbind_unsupported_default_keybinds(config);
+                preload_limux_ghostty_defaults(config);
                 ghostty_config_load_string(
                     config,
                     omarchy_overlay.as_ptr().cast::<c_char>(),
@@ -1083,6 +1084,24 @@ const UNSUPPORTED_DEFAULT_KEYBINDS: [&str; 14] = [
     "ctrl+shift+p",     // toggle_command_palette
 ];
 
+/// Default to `epoll` on Linux so multi-tab Limux sessions do not leave dozens
+/// of idle threads parked in `io_cqring_wait` (which inflates `/proc/pressure/io`
+/// and `iowait`). Loaded before the user's Ghostty files so an explicit
+/// `async-backend = io_uring` or `async-backend = auto` in user config wins.
+const DEFAULT_LINUX_ASYNC_BACKEND: &str = "async-backend = epoll\n";
+
+fn preload_limux_ghostty_defaults(config: ghostty_config_t) {
+    unbind_unsupported_default_keybinds(config);
+    unsafe {
+        ghostty_config_load_string(
+            config,
+            DEFAULT_LINUX_ASYNC_BACKEND.as_ptr().cast::<c_char>(),
+            DEFAULT_LINUX_ASYNC_BACKEND.len(),
+            c"/limux/default-async-backend.ghostty".as_ptr(),
+        );
+    }
+}
+
 /// Let these keys reach the program in the terminal. Ghostty consumes a bound
 /// key even when the host does not perform its action. Load this before the
 /// user's files, so that their keybinds win.
@@ -1147,12 +1166,17 @@ fn serialized_config(config: ghostty_config_t) -> Option<String> {
     contents
 }
 
+fn ensure_ghostty_initialized() {
+    GHOSTTY_LIB_INIT.get_or_init(|| unsafe {
+        let rc = ghostty_init(0, ptr::null_mut());
+        assert_eq!(rc, 0, "ghostty_init failed with status {rc}");
+    });
+}
+
 /// Initialize the global Ghostty app. Must be called once before creating surfaces.
 pub fn init_ghostty() {
     GHOSTTY.get_or_init(|| {
-        unsafe {
-            ghostty_init(0, ptr::null_mut());
-        }
+        ensure_ghostty_initialized();
 
         {
             let mut current = CURRENT_TERMINAL_FONT
@@ -5107,5 +5131,41 @@ mod tests {
         assert!(!ghostty_config_sets_theme(Some(
             "theme = Catppuccin Mocha\ntheme = \n"
         )));
+    }
+
+    #[test]
+    fn preload_limux_ghostty_defaults_sets_epoll_and_lets_user_override() {
+        ensure_ghostty_initialized();
+
+        let resolve_backend = |user_cfg: Option<&str>| -> Option<String> {
+            unsafe {
+                let config = ghostty_config_new();
+                preload_limux_ghostty_defaults(config);
+                if let Some(cfg) = user_cfg {
+                    ghostty_config_load_string(
+                        config,
+                        cfg.as_ptr().cast::<c_char>(),
+                        cfg.len(),
+                        c"/limux/test-user.ghostty".as_ptr(),
+                    );
+                }
+                ghostty_config_finalize(config);
+                let serialized = serialized_config(config);
+                ghostty_config_free(config);
+                serialized.and_then(|contents| {
+                    crate::ghostty_config::read_ghostty_value(&contents, "async-backend")
+                })
+            }
+        };
+
+        assert_eq!(resolve_backend(None).as_deref(), Some("epoll"));
+        assert_eq!(
+            resolve_backend(Some("async-backend = io_uring\n")).as_deref(),
+            Some("io_uring")
+        );
+        assert_eq!(
+            resolve_backend(Some("async-backend = auto\n")).as_deref(),
+            Some("auto")
+        );
     }
 }
