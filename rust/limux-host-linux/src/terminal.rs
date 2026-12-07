@@ -118,7 +118,7 @@ struct SurfaceEntry {
     on_open_url: Option<Rc<OpenUrlCallback>>,
     on_close: Option<Box<dyn Fn(Option<ChildExit>)>>,
     exit_reported: Cell<bool>,
-    hold_config_error: bool,
+    hold_on_child_exit: bool,
     clipboard_context: *mut ClipboardContext,
     // Hover URL preview for OSC 8 hyperlinks. The popover is a child of
     // `gl_area` so it inherits libadwaita's popover styling — matching the
@@ -1971,7 +1971,7 @@ unsafe extern "C" fn ghostty_action_cb(
                             .get(&surface_key)
                             .filter(|entry| entry.identity == identity)
                         {
-                            if entry.hold_config_error {
+                            if entry.hold_on_child_exit {
                                 return;
                             }
                             if let Some(cb) = &entry.on_close {
@@ -2235,6 +2235,13 @@ pub struct TerminalOptions {
     pub suppress_initial_focus: bool,
     pub saved_font_size: Option<f32>,
     pub startup_command: Option<String>,
+    /// Structured command argv executed directly without a shell wrapper
+    /// (used for `-e <cmd> [args...]` standalone launches). Takes precedence
+    /// over `startup_command`.
+    pub startup_argv: Option<Vec<String>>,
+    /// Keep the terminal surface open after the child process exits until the
+    /// user presses a key or closes the window (`--hold`).
+    pub wait_after_command: bool,
     pub initial_input: Option<String>,
     /// Extra environment variables to expose to the spawned shell
     /// (e.g. `LIMUX_WORKSPACE_ID`, `LIMUX_SURFACE_ID`, `LIMUX_PANE_ID`, `LIMUX_SOCKET`).
@@ -2496,6 +2503,8 @@ pub fn create_terminal(
     let saved_font_size = options.saved_font_size;
     let suppress_initial_focus = options.suppress_initial_focus;
     let startup_command = options.startup_command;
+    let startup_argv = options.startup_argv;
+    let wait_after_command = options.wait_after_command;
     let initial_input = options.initial_input;
     let extra_env = options.extra_env;
     let callbacks = Rc::new(RefCell::new(callbacks));
@@ -2831,9 +2840,15 @@ pub fn create_terminal(
             }
 
             let hold_config_error = flatpak::enabled() && flatpak::holds_config_error();
+            let hold_on_child_exit = hold_config_error || wait_after_command;
             let surface = if flatpak::enabled() {
-                config.wait_after_command = flatpak::wait_after_command(startup_command.as_deref());
-                match flatpak::argv(startup_command.as_deref(), &extra_env) {
+                config.wait_after_command =
+                    wait_after_command || flatpak::wait_after_command(startup_command.as_deref());
+                match flatpak::argv(
+                    startup_command.as_deref(),
+                    startup_argv.as_deref(),
+                    &extra_env,
+                ) {
                     Ok(argv) => {
                         let pointers: Vec<_> = argv.iter().map(|arg| arg.as_ptr()).collect();
                         unsafe {
@@ -2850,7 +2865,31 @@ pub fn create_terminal(
                         ptr::null_mut()
                     }
                 }
+            } else if let Some(argv) = startup_argv.as_deref().filter(|argv| !argv.is_empty()) {
+                config.wait_after_command = wait_after_command;
+                match argv
+                    .iter()
+                    .map(|arg| CString::new(arg.as_str()))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(c_argv) => {
+                        let pointers: Vec<_> = c_argv.iter().map(|arg| arg.as_ptr()).collect();
+                        unsafe {
+                            ghostty_surface_new_with_argv(
+                                app,
+                                &config,
+                                pointers.as_ptr(),
+                                pointers.len(),
+                            )
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("limux: invalid terminal command argument: {error}");
+                        ptr::null_mut()
+                    }
+                }
             } else {
+                config.wait_after_command = wait_after_command;
                 unsafe { ghostty_surface_new(app, &config) }
             };
             if surface.is_null() {
@@ -2961,7 +3000,7 @@ pub fn create_terminal(
                             }
                         })),
                         exit_reported: Cell::new(false),
-                        hold_config_error,
+                        hold_on_child_exit,
                         on_close: Some(Box::new({
                             let cb = callbacks.clone();
                             move |exit| {

@@ -60,6 +60,7 @@ struct GlobalOptions {
 enum CommandOutput {
     Text(String),
     Json(Value),
+    LaunchHost(Vec<String>),
 }
 
 struct ClientConnection {
@@ -264,12 +265,13 @@ const HELP: &str = r#"limux CLI
 Usage: limux [--socket <path>] [--json] [--id-format refs|both|uuids] <command> [args...]
        limux <command> --help
        limux --version
-       limux
+       limux [--working-directory <dir>] [--app-id <id>] [--title <title>] [--hold] [-e <command> [args...]]
 
-Running `limux` with no arguments launches the GTK app.
+Running `limux` with no arguments (or with terminal launch flags such as -e,
+--working-directory, --app-id, --title, or --hold) launches the GTK app.
 
 Common commands:
-  activate (present the existing window; never launch a new instance)
+  activate [--launch] (present the existing window; with --launch, start Limux if none is running)
   identify [--workspace <id|ref>] [--surface <id|ref>]
   list-panels [--workspace <id|ref>]
   list-panes [--workspace <id|ref>]
@@ -395,14 +397,100 @@ fn print_output(text: &str) -> Result<()> {
     }
 }
 
+fn is_host_launch_arg(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-e" | "--"
+            | "--hold"
+            | "--working-directory"
+            | "--dir"
+            | "--app-id"
+            | "--class"
+            | "--title"
+    ) || arg.starts_with("--working-directory=")
+        || arg.starts_with("--dir=")
+        || arg.starts_with("--app-id=")
+        || arg.starts_with("--class=")
+        || arg.starts_with("--title=")
+}
+
+fn validate_host_launch_args(args: &[String]) -> Result<()> {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "-e" | "--" => {
+                if idx + 1 >= args.len() {
+                    bail!("{arg} requires a command");
+                }
+                return Ok(());
+            }
+            "--hold" => idx += 1,
+            "--working-directory" | "--dir" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| anyhow!("{arg} requires a path"))?;
+                if value.is_empty() {
+                    bail!("{arg} requires a non-empty path");
+                }
+                idx += 2;
+            }
+            "--app-id" | "--class" => {
+                let value = args
+                    .get(idx + 1)
+                    .ok_or_else(|| anyhow!("{arg} requires a value"))?;
+                if value.is_empty() {
+                    bail!("{arg} requires a non-empty value");
+                }
+                idx += 2;
+            }
+            "--title" => {
+                args.get(idx + 1)
+                    .ok_or_else(|| anyhow!("--title requires a value"))?;
+                idx += 2;
+            }
+            _ => {
+                if let Some(value) = arg
+                    .strip_prefix("--working-directory=")
+                    .or_else(|| arg.strip_prefix("--dir="))
+                {
+                    if value.is_empty() {
+                        bail!("--working-directory requires a non-empty path");
+                    }
+                    idx += 1;
+                } else if let Some(value) = arg
+                    .strip_prefix("--app-id=")
+                    .or_else(|| arg.strip_prefix("--class="))
+                {
+                    if value.is_empty() {
+                        bail!("--app-id requires a non-empty value");
+                    }
+                    idx += 1;
+                } else if arg.starts_with("--title=") {
+                    idx += 1;
+                } else {
+                    bail!(
+                        "unknown terminal launch option: {arg}; pass -e <command> [args...] to run a command"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn should_launch_host(opts: &GlobalOptions) -> bool {
-    opts.command_args.is_empty()
-        && opts.request.is_none()
+    opts.request.is_none()
         && opts.socket.is_none()
         && opts.socket_mode == SocketMode::Runtime
         && !opts.json_output
         && !opts.pretty
         && opts.id_format == IdFormat::Refs
+        && (opts.command_args.is_empty()
+            || opts
+                .command_args
+                .first()
+                .is_some_and(|arg| is_host_launch_arg(arg)))
 }
 
 fn host_binary_candidates(exe: &Path) -> Vec<PathBuf> {
@@ -446,18 +534,23 @@ fn resolve_host_binary() -> Result<PathBuf> {
         })
 }
 
-fn launch_host() -> Result<()> {
+fn launch_host(args: &[String], socket_override: Option<&Path>) -> Result<()> {
     let host = resolve_host_binary()?;
+    let mut command = Command::new(&host);
+    command.args(args);
+    if let Some(socket) = socket_override {
+        command.env("LIMUX_SOCKET", socket);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
 
-        let error = Command::new(&host).exec();
+        let error = command.exec();
         Err(error).with_context(|| format!("failed to launch {}", host.display()))
     }
     #[cfg(not(unix))]
     {
-        let status = Command::new(&host)
+        let status = command
             .spawn()
             .with_context(|| format!("failed to launch {}", host.display()))?
             .wait()
@@ -799,18 +892,49 @@ fn window_activation_params(activation_token: Option<&str>, startup_id: Option<&
     }
 }
 
-async fn run_activate(client: &mut Client, args: &[String]) -> Result<Value> {
-    if !args.is_empty() {
-        bail!("activate takes no arguments; use --socket <path> before activate to target an instance");
-    }
+enum ActivateOutcome {
+    Activated(Value),
+    LaunchHost,
+}
+
+fn is_missing_socket_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                )
+            })
+    })
+}
+
+async fn run_activate(client: &mut Client, args: &[String]) -> Result<ActivateOutcome> {
+    let launch_if_absent = match args {
+        [] => false,
+        [flag] if flag == "--launch" => true,
+        _ => {
+            bail!(
+                "activate only accepts --launch; use --socket <path> before activate to target an instance"
+            )
+        }
+    };
     let activation_token = env::var("XDG_ACTIVATION_TOKEN").ok();
     let startup_id = env::var("DESKTOP_STARTUP_ID").ok();
-    client
+    match client
         .call(
             "window.activate",
             window_activation_params(activation_token.as_deref(), startup_id.as_deref()),
         )
         .await
+    {
+        Ok(payload) => Ok(ActivateOutcome::Activated(payload)),
+        Err(err) if launch_if_absent && is_missing_socket_error(&err) => {
+            Ok(ActivateOutcome::LaunchHost)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn run_save_session(client: &mut Client, args: &[String]) -> Result<Value> {
@@ -4985,14 +5109,16 @@ async fn execute_command(client: &mut Client, opts: &GlobalOptions) -> Result<Co
 
     let mut out = match command {
         "--version" | "-V" => CommandOutput::Text(format!("limux {}", env!("CARGO_PKG_VERSION"))),
-        "activate" => {
-            let payload = run_activate(client, args).await?;
-            if opts.json_output {
-                CommandOutput::Json(payload)
-            } else {
-                CommandOutput::Text("OK".to_string())
+        "activate" => match run_activate(client, args).await? {
+            ActivateOutcome::Activated(payload) => {
+                if opts.json_output {
+                    CommandOutput::Json(payload)
+                } else {
+                    CommandOutput::Text("OK".to_string())
+                }
             }
-        }
+            ActivateOutcome::LaunchHost => CommandOutput::LaunchHost(Vec::new()),
+        },
         "save-session" => {
             let payload = run_save_session(client, args).await?;
             if opts.json_output {
@@ -5298,7 +5424,11 @@ async fn execute_command(client: &mut Client, opts: &GlobalOptions) -> Result<Co
 async fn main() -> Result<()> {
     let opts = parse_global_args()?;
     if should_launch_host(&opts) {
-        return launch_host();
+        if let Err(err) = validate_host_launch_args(&opts.command_args) {
+            eprintln!("{err:#}");
+            std::process::exit(2);
+        }
+        return launch_host(&opts.command_args, None);
     }
 
     let socket = resolve_socket_path(opts.socket.clone(), opts.socket_mode);
@@ -5316,6 +5446,7 @@ async fn main() -> Result<()> {
             };
             print_output(&encoded)
         }
+        Ok(CommandOutput::LaunchHost(args)) => launch_host(&args, opts.socket.as_deref()),
         Err(err) => {
             eprintln!("{err:#}");
             std::process::exit(1);
@@ -5344,16 +5475,89 @@ mod cli_arg_tests {
     }
 
     #[test]
-    fn no_args_launches_host_but_cli_flags_do_not() {
+    fn no_args_and_terminal_launch_flags_launch_host_but_cli_flags_do_not() {
         assert!(should_launch_host(&default_opts(Vec::new())));
+        assert!(should_launch_host(&default_opts(args(&[
+            "--working-directory=/tmp/project"
+        ]))));
+        assert!(should_launch_host(&default_opts(args(&[
+            "--working-directory=/tmp/project",
+            "--app-id=org.omarchy.btop",
+            "-e",
+            "btop",
+            "--utf-force",
+        ]))));
+        assert!(should_launch_host(&default_opts(args(&[
+            "--dir",
+            "/tmp",
+            "--class",
+            "TUI.float",
+            "--title",
+            "Logs",
+            "--hold",
+            "-e",
+            "sh",
+            "-c",
+            "echo --help",
+        ]))));
+        assert!(should_launch_host(&default_opts(args(&["--", "htop"]))));
 
         let mut json_only = default_opts(Vec::new());
         json_only.json_output = true;
         assert!(!should_launch_host(&json_only));
 
+        let mut json_with_exec = default_opts(args(&["-e", "btop"]));
+        json_with_exec.json_output = true;
+        assert!(!should_launch_host(&json_with_exec));
+
         assert!(!should_launch_host(&default_opts(args(&[
             "list-workspaces"
         ]))));
+        assert!(!should_launch_host(&default_opts(args(&["--version"]))));
+        assert!(!should_launch_host(&default_opts(args(&["-V"]))));
+    }
+
+    #[test]
+    fn validate_host_launch_args_accepts_terminal_flags_and_rejects_malformed() {
+        assert!(validate_host_launch_args(&[]).is_ok());
+        assert!(validate_host_launch_args(&args(&[
+            "--working-directory=/tmp",
+            "--app-id=org.omarchy.btop",
+            "-e",
+            "sh",
+            "-c",
+            "echo --unknown --help",
+        ]))
+        .is_ok());
+        assert!(validate_host_launch_args(&args(&[
+            "--dir",
+            "/tmp",
+            "--class",
+            "TUI.float",
+            "--title",
+            "Build",
+            "--hold",
+            "--",
+            "cargo",
+            "test",
+        ]))
+        .is_ok());
+
+        for bad in [
+            args(&["-e"]),
+            args(&["--"]),
+            args(&["--working-directory"]),
+            args(&["--working-directory="]),
+            args(&["--app-id"]),
+            args(&["--app-id="]),
+            args(&["--title"]),
+            args(&["--working-directory=/tmp", "--unknown"]),
+        ] {
+            assert!(
+                validate_host_launch_args(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5368,7 +5572,9 @@ mod cli_arg_tests {
                 CommandOutput::Text(text) => {
                     assert_eq!(text, format!("limux {}", env!("CARGO_PKG_VERSION")));
                 }
-                CommandOutput::Json(_) => panic!("version should be plain text"),
+                CommandOutput::Json(_) | CommandOutput::LaunchHost(_) => {
+                    panic!("version should be plain text")
+                }
             }
         }
     }
@@ -5410,7 +5616,75 @@ mod cli_arg_tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().starts_with("activate takes no arguments"));
+        assert!(error
+            .to_string()
+            .starts_with("activate only accepts --launch"));
+    }
+
+    #[tokio::test]
+    async fn activate_launch_falls_back_when_socket_absent_or_stale_and_activates_live_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let absent_socket = directory.path().join("absent.sock");
+        let mut client = Client::new(absent_socket);
+        let output = execute_command(&mut client, &default_opts(args(&["activate", "--launch"])))
+            .await
+            .expect("activate --launch should request host launch when absent");
+        assert!(matches!(output, CommandOutput::LaunchHost(ref args) if args.is_empty()));
+
+        // Stale socket file with no listener produces ConnectionRefused.
+        let stale_socket = directory.path().join("stale.sock");
+        {
+            let _listener = tokio::net::UnixListener::bind(&stale_socket).unwrap();
+        }
+        let mut stale_client = Client::new(stale_socket);
+        let output = execute_command(
+            &mut stale_client,
+            &default_opts(args(&["activate", "--launch"])),
+        )
+        .await
+        .expect("activate --launch should request host launch on stale socket");
+        assert!(matches!(output, CommandOutput::LaunchHost(ref args) if args.is_empty()));
+
+        // Live server should be activated without launching a new host.
+        let live_socket = directory.path().join("live.sock");
+        let listener = tokio::net::UnixListener::bind(&live_socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: V2Request = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.method, "window.activate");
+            let resp = json!({
+                "id": req.id,
+                "ok": true,
+                "result": { "activated": true }
+            });
+            writer
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let mut live_client = Client::new(live_socket);
+        let output = execute_command(
+            &mut live_client,
+            &default_opts(args(&["activate", "--launch"])),
+        )
+        .await
+        .expect("activate --launch should activate live server");
+        assert!(matches!(output, CommandOutput::Text(ref text) if text == "OK"));
+        server.await.unwrap();
+
+        let error = execute_command(
+            &mut live_client,
+            &default_opts(args(&["activate", "--launch", "--extra"])),
+        )
+        .await
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("activate only accepts --launch"));
     }
 
     #[tokio::test]

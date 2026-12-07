@@ -7,6 +7,7 @@ mod gui_hooks;
 mod ime;
 mod input_seats;
 mod keybind_editor;
+mod launch_options;
 mod layout_state;
 mod link_uri;
 mod omarchy_theme;
@@ -279,8 +280,15 @@ fn main() {
     if let Some(code) = browser_sandbox::run_if_requested() {
         std::process::exit(code);
     }
-    // Handle --version flag
-    if std::env::args().any(|a| a == "--version" || a == "-v") {
+    let parsed_args = match launch_options::parse_host_args(std::env::args()) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("limux: {error}");
+            std::process::exit(2);
+        }
+    };
+    // Handle --version flag (only before -e / --)
+    if parsed_args.show_version {
         println!("Limux {VERSION}");
         return;
     }
@@ -297,22 +305,30 @@ fn main() {
     // Initialize Ghostty before GTK app starts
     terminal::init_ghostty();
 
+    let (application_id, app_id_warning) = parsed_args
+        .launch
+        .resolve_application_id(APP_ID, adw::gio::Application::id_is_valid);
+    if let Some(warning) = app_id_warning {
+        eprintln!("limux: {warning}");
+    }
+
     let app = adw::Application::builder()
-        .application_id(APP_ID)
+        .application_id(application_id)
         .flags(adw::gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
     let input_seat_bridge = Rc::new(OnceCell::new());
     let input_seat_bridge_for_activate = Rc::clone(&input_seat_bridge);
+    let launch_options = parsed_args.launch;
     app.connect_activate(move |app| {
         if input_seat_bridge_for_activate.get().is_none() {
             let bridge = gtk4::gdk::Display::default()
                 .and_then(|display| input_seats::InputSeatRemovalBridge::install(&display));
             let _ = input_seat_bridge_for_activate.set(bridge);
         }
-        window::build_window(app);
+        window::build_window_with_options(app, &launch_options);
     });
-    app.run();
+    app.run_with_args(&parsed_args.gtk_args);
     browser_sandbox::cancel_and_join_on_shutdown();
 }
 
