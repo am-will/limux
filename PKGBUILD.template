@@ -33,4 +33,7 @@ package() {
     install -dm755 "${pkgdir}/usr/share/icons"
     cp -r share/icons/hicolor "${pkgdir}/usr/share/icons/"
     cp -r share/limux "${pkgdir}/usr/share/limux"
+    if [ -f LICENSE ]; then
+        install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    fi
 }

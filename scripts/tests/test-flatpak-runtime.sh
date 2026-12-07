@@ -238,7 +238,7 @@ jq -e '.name == "limux-control"' "$RUN_DIR/host-launcher-identify.json" >/dev/nu
 printf '%s\n' "$HOST_CLI" >"$RUN_DIR/host-cli-path"
 cli read-screen --workspace "$WORKSPACE" --surface "$SURFACE" >"$RUN_DIR/screen.txt"
 rg -q FLATPAK_HOST_OK "$RUN_DIR/screen.txt"
-WINDOW="$(xdotool search --onlyvisible --name '^Limux v' | head -1)"
+WINDOW="$(xdotool search --onlyvisible --name '^Limux' | head -1)"
 cli send --workspace "$WORKSPACE" --surface "$SURFACE" "stty size > '$RUN_DIR/size-before'" >/dev/null
 cli send-key --workspace "$WORKSPACE" --surface "$SURFACE" Return >/dev/null
 for _ in $(seq 1 50); do [ -s "$RUN_DIR/size-before" ] && break; sleep 0.1; done

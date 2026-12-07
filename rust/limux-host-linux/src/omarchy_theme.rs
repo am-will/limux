@@ -109,6 +109,24 @@ pub struct OmarchyPalette {
     pub accent_fg: Rgb,
     pub unread: Rgb,
     pub error: Rgb,
+    pub ansi: [Option<Rgb>; 16],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OmarchyCssOptions<'a> {
+    pub unread_color_override: Option<&'a str>,
+    pub background_opacity: f64,
+    pub glassy: bool,
+}
+
+impl<'a> Default for OmarchyCssOptions<'a> {
+    fn default() -> Self {
+        Self {
+            unread_color_override: None,
+            background_opacity: 1.0,
+            glassy: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +221,20 @@ fn should_watch_omarchy_in(
     }
 }
 
+/// Return true when Omarchy's Glassy window transparency mode is active.
+pub fn is_omarchy_glassy() -> bool {
+    is_omarchy_glassy_in(dirs::state_dir().as_deref())
+}
+
+fn is_omarchy_glassy_in(state_dir: Option<&Path>) -> bool {
+    state_dir
+        .map(|base| {
+            base.join("omarchy/toggles/hypr/window-glassy.lua")
+                .is_file()
+        })
+        .unwrap_or(false)
+}
+
 /// Return watchable Omarchy directories, falling back to existing parent
 /// directories so live reload still activates if Omarchy creates its theme
 /// directories after Limux starts.
@@ -226,6 +258,26 @@ fn omarchy_watch_dirs_in(state_dir: Option<&Path>, config_dir: Option<&Path>) ->
             push_unique_dir(&mut dirs_out, omarchy_dir);
         } else if base.is_dir() {
             push_unique_dir(&mut dirs_out, base.to_path_buf());
+        }
+    }
+    if let Some(state_base) = state_dir {
+        let toggles_hypr = state_base.join("omarchy/toggles/hypr");
+        let toggles_dir = state_base.join("omarchy/toggles");
+        let omarchy_dir = state_base.join("omarchy");
+        if toggles_hypr.is_dir() {
+            push_unique_dir(&mut dirs_out, toggles_hypr);
+        } else if toggles_dir.is_dir() {
+            push_unique_dir(&mut dirs_out, toggles_dir);
+        } else if omarchy_dir.is_dir() {
+            push_unique_dir(&mut dirs_out, omarchy_dir);
+        }
+    }
+    if let Some(config_base) = config_dir {
+        let ghostty_dir = config_base.join("ghostty");
+        if ghostty_dir.is_dir() {
+            push_unique_dir(&mut dirs_out, ghostty_dir);
+        } else if config_base.is_dir() {
+            push_unique_dir(&mut dirs_out, config_base.to_path_buf());
         }
     }
     dirs_out
@@ -357,14 +409,20 @@ fn build_ghostty_theme_from_palette(palette: &OmarchyPalette) -> String {
             selection_bg.contrast_fg()
         }
     });
-    format!(
+    let mut out = format!(
         "background = {}\nforeground = {}\ncursor-color = {}\nselection-background = {}\nselection-foreground = {}\n",
         palette.background.to_hex(),
         palette.foreground.to_hex(),
         cursor.to_hex(),
         selection_bg.to_hex(),
         selection_fg.to_hex(),
-    )
+    );
+    for (idx, color) in palette.ansi.iter().enumerate() {
+        if let Some(rgb) = color {
+            out.push_str(&format!("palette = {idx}={}\n", rgb.to_hex()));
+        }
+    }
+    out
 }
 
 /// Parse Omarchy's `colors.toml` into an `OmarchyPalette`.
@@ -400,13 +458,9 @@ fn parse_colors_toml_with_light_marker(
     let mut selection: Option<Rgb> = None;
     let mut selection_background: Option<Rgb> = None;
     let mut selection_foreground: Option<Rgb> = None;
-    let mut blue: Option<Rgb> = None;
-    let mut color4: Option<Rgb> = None;
-    let mut yellow: Option<Rgb> = None;
-    let mut color3: Option<Rgb> = None;
     let mut orange: Option<Rgb> = None;
-    let mut red: Option<Rgb> = None;
-    let mut color1: Option<Rgb> = None;
+    let mut named_ansi: [Option<Rgb>; 16] = [None; 16];
+    let mut numbered_ansi: [Option<Rgb>; 16] = [None; 16];
 
     for raw_line in contents.lines() {
         let line = raw_line.trim();
@@ -443,14 +497,32 @@ fn parse_colors_toml_with_light_marker(
             "selection" => selection = Rgb::parse_hex(val),
             "selection_background" => selection_background = Rgb::parse_hex(val),
             "selection_foreground" => selection_foreground = Rgb::parse_hex(val),
-            "blue" => blue = Rgb::parse_hex(val),
-            "color4" => color4 = Rgb::parse_hex(val),
-            "yellow" => yellow = Rgb::parse_hex(val),
-            "color3" => color3 = Rgb::parse_hex(val),
             "orange" => orange = Rgb::parse_hex(val),
-            "red" => red = Rgb::parse_hex(val),
-            "color1" => color1 = Rgb::parse_hex(val),
-            _ => {}
+            "black" => named_ansi[0] = Rgb::parse_hex(val),
+            "red" => named_ansi[1] = Rgb::parse_hex(val),
+            "green" => named_ansi[2] = Rgb::parse_hex(val),
+            "yellow" => named_ansi[3] = Rgb::parse_hex(val),
+            "blue" => named_ansi[4] = Rgb::parse_hex(val),
+            "magenta" => named_ansi[5] = Rgb::parse_hex(val),
+            "cyan" => named_ansi[6] = Rgb::parse_hex(val),
+            "white" => named_ansi[7] = Rgb::parse_hex(val),
+            "bright_black" => named_ansi[8] = Rgb::parse_hex(val),
+            "bright_red" => named_ansi[9] = Rgb::parse_hex(val),
+            "bright_green" => named_ansi[10] = Rgb::parse_hex(val),
+            "bright_yellow" => named_ansi[11] = Rgb::parse_hex(val),
+            "bright_blue" => named_ansi[12] = Rgb::parse_hex(val),
+            "bright_magenta" => named_ansi[13] = Rgb::parse_hex(val),
+            "bright_cyan" => named_ansi[14] = Rgb::parse_hex(val),
+            "bright_white" => named_ansi[15] = Rgb::parse_hex(val),
+            _ => {
+                if let Some(index) = key
+                    .strip_prefix("color")
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                    .filter(|&idx| idx < 16)
+                {
+                    numbered_ansi[index] = Rgb::parse_hex(val);
+                }
+            }
         }
     }
 
@@ -462,15 +534,18 @@ fn parse_colors_toml_with_light_marker(
         _ if light_mode_marker => false,
         _ => background.is_dark(),
     };
+    let mut ansi = [None; 16];
+    for idx in 0..16 {
+        ansi[idx] = named_ansi[idx].or(numbered_ansi[idx]);
+    }
     let accent = accent
         .or(selection_background)
         .or(selection)
-        .or(blue)
-        .or(color4)
+        .or(ansi[4])
         .unwrap_or_else(|| Rgb::new(0x3b, 0x82, 0xf6));
     let accent_fg = selection_foreground.unwrap_or_else(|| accent.contrast_fg());
-    let unread = yellow.or(color3).or(orange).unwrap_or(accent);
-    let error = red.or(color1).unwrap_or_else(|| Rgb::new(0xdc, 0x5d, 0x44));
+    let unread = ansi[3].or(orange).unwrap_or(accent);
+    let error = ansi[1].unwrap_or_else(|| Rgb::new(0xdc, 0x5d, 0x44));
 
     Some(OmarchyPalette {
         is_dark,
@@ -489,6 +564,7 @@ fn parse_colors_toml_with_light_marker(
         accent_fg,
         unread,
         error,
+        ansi,
     })
 }
 
@@ -512,12 +588,41 @@ fn parse_toml_string_value(raw: &str) -> Option<&str> {
 /// colors are derived dynamically from the active Omarchy theme. When `None`
 /// (e.g. on systems without Omarchy installed), the sharp flat Omarchy layout
 /// and sidebar styling still applies using GTK's existing semantic colors.
+#[cfg(test)]
 pub fn build_omarchy_css(
     palette: Option<&OmarchyPalette>,
     unread_color_override: Option<&str>,
 ) -> String {
+    build_omarchy_css_with_options(
+        palette,
+        OmarchyCssOptions {
+            unread_color_override,
+            ..OmarchyCssOptions::default()
+        },
+    )
+}
+
+pub fn build_omarchy_css_with_options(
+    palette: Option<&OmarchyPalette>,
+    options: OmarchyCssOptions<'_>,
+) -> String {
     let Some(p) = palette else {
-        return build_omarchy_structural_css(unread_color_override);
+        return build_omarchy_structural_css(options.unread_color_override, options.glassy);
+    };
+    let unread_color_override = options.unread_color_override;
+    let opacity = if options.background_opacity.is_finite() {
+        options.background_opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let translucent = opacity < 1.0 - f64::EPSILON;
+    let alpha = opacity as f32;
+    let surface_color = |rgb: Rgb| -> String {
+        if translucent {
+            rgb.to_rgba(alpha)
+        } else {
+            rgb.to_hex()
+        }
     };
 
     let bg = p.background;
@@ -584,11 +689,11 @@ pub fn build_omarchy_css(
         .filter(|&c| c != chrome_bg && c != bg)
         .unwrap_or_else(|| fg.mix(bg, 0.48));
 
-    let bg_hex = bg.to_hex();
-    let chrome_bg_hex = chrome_bg.to_hex();
+    let bg_hex = surface_color(bg);
+    let chrome_bg_hex = surface_color(chrome_bg);
     let fg_hex = fg.to_hex();
     let active_fg_hex = active_fg.to_hex();
-    let sidebar_bg_hex = sidebar_bg.to_hex();
+    let sidebar_bg_hex = surface_color(sidebar_bg);
     let list_bg_hex = list_bg.to_hex();
     let dialog_bg_hex = dialog_bg.to_hex();
     let card_bg_hex = card_bg.to_hex();
@@ -607,6 +712,11 @@ pub fn build_omarchy_css(
     let accent_hex = accent.to_hex();
     let accent_fg_hex = accent_fg.to_hex();
     let error_hex = p.error.to_hex();
+    let glassy_css = if options.glassy {
+        "window {\n    backdrop-filter: blur(20px);\n}\n"
+    } else {
+        ""
+    };
 
     let (unread_border, unread_bg, unread_msg) = match unread_color_override {
         Some(custom) => (
@@ -939,12 +1049,24 @@ scrollbar slider {{
 .limux-ws-close-btn {{
     border-radius: 2px;
 }}
-"#
+
+label.limux-toast {{
+    background-color: {popover_bg_hex};
+    color: {fg_hex};
+    border: 1px solid {popover_border_hex};
+    border-radius: 2px;
+}}
+{glassy_css}"#
     )
 }
 
-fn build_omarchy_structural_css(unread_color_override: Option<&str>) -> String {
+fn build_omarchy_structural_css(unread_color_override: Option<&str>, glassy: bool) -> String {
     let unread_color = unread_color_override.unwrap_or("#ffbe71");
+    let glassy_css = if glassy {
+        "window {\n    backdrop-filter: blur(20px);\n}\n"
+    } else {
+        ""
+    };
     format!(
         r#"/* Omarchy structural GTK4 / libadwaita + Limux theme (fallback colors) */
 window,
@@ -1104,7 +1226,14 @@ scrollbar slider {{
 .limux-dialog-secondary-btn:hover {{
     border-color: @accent_bg_color;
 }}
-"#
+
+label.limux-toast {{
+    background-color: @popover_bg_color;
+    color: @popover_fg_color;
+    border: 1px solid alpha(@window_fg_color, 0.14);
+    border-radius: 2px;
+}}
+{glassy_css}"#
     )
 }
 
@@ -1249,6 +1378,13 @@ fn is_relevant_omarchy_theme_change(changed: &gio::File, other: Option<&gio::Fil
                         | "colors.toml"
                         | "ghostty.conf"
                         | "light.mode"
+                        | "toggles"
+                        | "hypr"
+                        | "window-glassy.lua"
+                        | "window-opaque.lua"
+                        | "ghostty"
+                        | "config"
+                        | "config.ghostty"
                 )
             })
     };
@@ -1259,7 +1395,12 @@ fn is_omarchy_dir_or_symlink_change(changed: &gio::File, other: Option<&gio::Fil
     let matches = |file: &gio::File| {
         file.basename()
             .and_then(|name| name.to_str().map(str::to_owned))
-            .is_some_and(|name| matches!(name.as_str(), "omarchy" | "current" | "theme"))
+            .is_some_and(|name| {
+                matches!(
+                    name.as_str(),
+                    "omarchy" | "current" | "theme" | "toggles" | "hypr" | "ghostty"
+                )
+            })
     };
     matches(changed) || other.is_some_and(matches)
 }
@@ -1445,6 +1586,7 @@ red = '#d20f39'
             accent_fg: Rgb::new(255, 255, 255),
             unread: Rgb::new(255, 190, 113),
             error: Rgb::new(220, 93, 68),
+            ansi: [None; 16],
         };
         let dark_lifted = dark.background.mix(dark.foreground, 0.05);
         assert!(dark_lifted.luminance() > dark.background.luminance());
@@ -1466,6 +1608,7 @@ red = '#d20f39'
             accent_fg: Rgb::new(255, 255, 255),
             unread: Rgb::new(223, 142, 29),
             error: Rgb::new(210, 15, 57),
+            ansi: [None; 16],
         };
         let light_shaded = light.background.mix(light.foreground, 0.05);
         assert!(light_shaded.luminance() < light.background.luminance());
@@ -1685,6 +1828,67 @@ selection_background = "#cdd6f4"
     }
 
     #[test]
+    fn colors_toml_fallback_emits_16_ansi_palette_colors() {
+        let toml = r##"
+mode = "dark"
+background = "#101315"
+foreground = "#cacccc"
+black = "#0c0e10"
+red = "#cc241d"
+green = "#98971a"
+yellow = "#d79921"
+blue = "#458588"
+magenta = "#b16286"
+cyan = "#689d6a"
+white = "#a89984"
+color8 = "#928374"
+bright_red = "#fb4934"
+color15 = "#ebdbb2"
+"##;
+        let palette = parse_colors_toml(toml).expect("palette");
+        let ghostty = super::build_ghostty_theme_from_palette(&palette);
+        assert!(ghostty.contains("palette = 0=#0c0e10\n"));
+        assert!(ghostty.contains("palette = 1=#cc241d\n"));
+        assert!(ghostty.contains("palette = 2=#98971a\n"));
+        assert!(ghostty.contains("palette = 8=#928374\n"));
+        assert!(ghostty.contains("palette = 9=#fb4934\n"));
+        assert!(ghostty.contains("palette = 15=#ebdbb2\n"));
+    }
+
+    #[test]
+    fn omarchy_css_supports_translucent_chrome_glassy_blur_and_toasts() {
+        let palette = parse_colors_toml(SAMPLE_DARK_COLORS_TOML).expect("palette");
+        let css = super::build_omarchy_css_with_options(
+            Some(&palette),
+            super::OmarchyCssOptions {
+                unread_color_override: None,
+                background_opacity: 0.85,
+                glassy: true,
+            },
+        );
+        assert!(css.contains("rgba("), "expected translucent rgba chrome");
+        assert!(css.contains("backdrop-filter: blur(20px);"));
+        assert!(css.contains("label.limux-toast"));
+    }
+
+    #[test]
+    fn omarchy_watcher_includes_ghostty_config_and_glassy_toggles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path().join("state");
+        let config = temp.path().join("config");
+        std::fs::create_dir_all(state.join("omarchy/toggles/hypr")).unwrap();
+        std::fs::create_dir_all(config.join("ghostty")).unwrap();
+
+        assert!(!super::is_omarchy_glassy_in(Some(&state)));
+        std::fs::write(state.join("omarchy/toggles/hypr/window-glassy.lua"), "").unwrap();
+        assert!(super::is_omarchy_glassy_in(Some(&state)));
+
+        let dirs = omarchy_watch_dirs_in(Some(&state), Some(&config));
+        assert!(dirs.contains(&state.join("omarchy/toggles/hypr")));
+        assert!(dirs.contains(&config.join("ghostty")));
+    }
+
+    #[test]
     #[ignore = "requires GTK; exercised by xvfb-smoke-test.sh"]
     fn gtk_css_provider_parses_omarchy_css_without_errors() {
         gtk4::init().expect("initialize GTK");
@@ -1696,6 +1900,17 @@ selection_background = "#cdd6f4"
             (
                 "dark-custom-unread",
                 build_omarchy_css(Some(&dark_palette), Some("#10b981")),
+            ),
+            (
+                "dark-translucent-glassy",
+                super::build_omarchy_css_with_options(
+                    Some(&dark_palette),
+                    super::OmarchyCssOptions {
+                        unread_color_override: None,
+                        background_opacity: 0.85,
+                        glassy: true,
+                    },
+                ),
             ),
             ("light", build_omarchy_css(Some(&light_palette), None)),
             ("fallback", build_omarchy_css(None, None)),

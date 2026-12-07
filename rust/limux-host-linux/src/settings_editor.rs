@@ -729,16 +729,17 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
     group.add(&tab_activity_timeout_row);
 
     let controls_row = adw::ActionRow::builder()
-        .title("Window controls side")
-        .subtitle("Place close, minimize, and maximize on the left or right of the top bar (or of the sidebar header when the top bar is off)")
+        .title("Window controls")
+        .subtitle("Place close, minimize, and maximize on the left or right, or hide them")
         .build();
     controls_row.set_title_lines(1);
     controls_row.set_subtitle_lines(3);
-    let controls_dropdown = gtk::DropDown::from_strings(&["Left", "Right"]);
+    let controls_dropdown = gtk::DropDown::from_strings(&["Left", "Right", "Hidden"]);
     let initial_side = input.config.borrow().interface.window_controls_side;
     controls_dropdown.set_selected(match initial_side {
         WindowControlsSide::Left => 0,
         WindowControlsSide::Right => 1,
+        WindowControlsSide::Hidden => 2,
     });
     controls_dropdown.set_valign(gtk::Align::Center);
     controls_row.add_suffix(&controls_dropdown);
@@ -1048,6 +1049,7 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
             }
             let side = match dropdown.selected() {
                 0 => WindowControlsSide::Left,
+                2 => WindowControlsSide::Hidden,
                 _ => WindowControlsSide::Right,
             };
             if side == config.borrow().interface.window_controls_side {
@@ -1061,6 +1063,7 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
             let selected = match effective {
                 WindowControlsSide::Left => 0,
                 WindowControlsSide::Right => 1,
+                WindowControlsSide::Hidden => 2,
             };
             if dropdown.selected() != selected {
                 syncing.set(true);
@@ -1227,7 +1230,7 @@ mod tests {
             switch.set_active(false);
             assert!(switch.is_active(), "{title} retained a rejected setting");
         }
-        let dropdown = find_control(&page, "Window controls side")
+        let dropdown = find_control(&page, "Window controls")
             .expect("settings control")
             .downcast::<gtk::DropDown>()
             .expect("dropdown");
