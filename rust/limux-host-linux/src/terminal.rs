@@ -18,6 +18,7 @@ use limux_ghostty_sys::*;
 
 use crate::app_config::LinkOpenDestination;
 use crate::link_uri;
+use crate::local_file_link::LocalFileMenuKind;
 use crate::shortcut_config::NormalizedShortcut;
 
 mod clipboard;
@@ -35,6 +36,7 @@ use clipboard::{
 };
 pub(crate) use context_menu::broadcast_binding_action;
 use context_menu::*;
+pub(crate) use flatpak::enabled as in_flatpak;
 pub(crate) use image_paste::ImagePasteDestination;
 pub(crate) use input_keys::CLIPBOARD_TOAST_CSS;
 use input_keys::*;
@@ -72,6 +74,7 @@ type PwdChangedCallback = dyn Fn(&str);
 type DesktopNotificationCallback = dyn Fn(&str, &str, bool);
 type BellCallback = dyn Fn(bool);
 type OpenUrlCallback = dyn Fn(&str, LinkOpenRequest);
+type ClassifyLocalFileLinkCallback = dyn Fn(&str) -> Option<LocalFileMenuKind>;
 type VoidCallback = dyn Fn();
 type WidgetCallback = dyn Fn(&gtk::Widget);
 type IdentityCallback = dyn Fn() -> TerminalIdentity;
@@ -79,7 +82,9 @@ type IdentityCallback = dyn Fn() -> TerminalIdentity;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkOpenRequest {
     Configured,
+    DefaultApp,
     Destination(LinkOpenDestination),
+    ShowInFolder,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2192,6 +2197,7 @@ pub struct TerminalCallbacks {
     pub on_bell: Box<BellCallback>,
     pub on_close: Box<dyn Fn(Option<ChildExit>)>,
     pub on_open_url: Box<OpenUrlCallback>,
+    pub classify_local_file_link: Box<ClassifyLocalFileLinkCallback>,
     pub on_open_browser_here: Box<VoidCallback>,
     pub on_split_right: Box<VoidCallback>,
     pub on_split_down: Box<VoidCallback>,
@@ -2215,6 +2221,7 @@ impl TerminalCallbacks {
             on_bell: Box::new(|_| {}),
             on_close: Box::new(|_| {}),
             on_open_url: Box::new(|_, _| {}),
+            classify_local_file_link: Box::new(|_| None),
             on_open_browser_here: Box::new(|| {}),
             on_split_right: Box::new(|| {}),
             on_split_down: Box::new(|| {}),

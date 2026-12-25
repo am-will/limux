@@ -170,6 +170,18 @@ pub(super) fn show_terminal_context_menu(
     }
 }
 
+pub(super) fn local_file_context_menu_items(kind: LocalFileMenuKind) -> &'static [&'static str] {
+    match kind {
+        LocalFileMenuKind::Directory => &["Open Folder"],
+        LocalFileMenuKind::OpenDefaultOnly => &["Open", "Show in Folder"],
+        LocalFileMenuKind::OpenInEditorOrDefault => {
+            &["Open in Editor", "Open with Default App", "Show in Folder"]
+        }
+        LocalFileMenuKind::OpenInEditorOnly => &["Open in Editor", "Show in Folder"],
+        LocalFileMenuKind::ShowInFolderOnly => &["Show in Folder"],
+    }
+}
+
 pub(super) fn build_terminal_context_menu(
     gl_area: &gtk::GLArea,
     overlay: &gtk::Overlay,
@@ -192,6 +204,13 @@ pub(super) fn build_terminal_context_menu(
     }
     if url.as_deref().is_some_and(link_uri::is_safe_external_url) {
         items.push(("Open in", true));
+    } else if let Some(kind) = url
+        .as_deref()
+        .and_then(|url| (callbacks.borrow().classify_local_file_link)(url))
+    {
+        for label in local_file_context_menu_items(kind) {
+            items.push((label, true));
+        }
     }
     items.extend([
         ("Paste", true),
@@ -323,6 +342,21 @@ pub(super) fn build_terminal_context_menu(
                             }
                         }
                     }
+                    "Open" | "Open Folder" | "Open in Editor" => {
+                        if let Some(url) = url.as_deref() {
+                            (cb.borrow().on_open_url)(url, LinkOpenRequest::Configured);
+                        }
+                    }
+                    "Open with Default App" => {
+                        if let Some(url) = url.as_deref() {
+                            (cb.borrow().on_open_url)(url, LinkOpenRequest::DefaultApp);
+                        }
+                    }
+                    "Show in Folder" => {
+                        if let Some(url) = url.as_deref() {
+                            (cb.borrow().on_open_url)(url, LinkOpenRequest::ShowInFolder);
+                        }
+                    }
                     "Paste" => paste_clipboard(surface, &cb),
                     "Browser" => {
                         let callbacks = cb.borrow();
@@ -430,4 +464,33 @@ pub(super) fn build_terminal_context_menu(
     }
 
     popover
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_file_context_menu_items, LocalFileMenuKind};
+
+    #[test]
+    fn local_file_context_menu_items_match_target_kind() {
+        assert_eq!(
+            local_file_context_menu_items(LocalFileMenuKind::Directory),
+            &["Open Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileMenuKind::OpenDefaultOnly),
+            &["Open", "Show in Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileMenuKind::OpenInEditorOrDefault),
+            &["Open in Editor", "Open with Default App", "Show in Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileMenuKind::OpenInEditorOnly),
+            &["Open in Editor", "Show in Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileMenuKind::ShowInFolderOnly),
+            &["Show in Folder"]
+        );
+    }
 }

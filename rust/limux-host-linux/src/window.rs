@@ -8414,6 +8414,19 @@ pub(crate) fn create_pane_for_workspace(
         on_open_url_in_browser: Box::new(move |pane_widget, url| {
             open_url_in_browser_tab(&state_for_open_url, &ws_id_open_url, pane_widget, url);
         }),
+        on_open_terminal_command: Box::new({
+            let state = state.clone();
+            let ws_id = ws_id.to_string();
+            move |pane_widget, working_directory, command| {
+                open_terminal_command_in_split(
+                    &state,
+                    &ws_id,
+                    pane_widget,
+                    working_directory,
+                    command,
+                );
+            }
+        }),
         on_open_keybinds: Box::new(move |anchor| {
             open_keybind_editor_tab(&state_for_keybinds, anchor);
         }),
@@ -9420,6 +9433,52 @@ fn open_url_in_browser_tab(state: &State, ws_id: &str, pane_widget: &gtk::Widget
             .is_some()
         },
         |target| pane::add_browser_tab_to_pane_with_uri(target, Some(url)),
+    );
+}
+
+fn open_terminal_command_in_split(
+    state: &State,
+    ws_id: &str,
+    pane_widget: &gtk::Widget,
+    working_directory: Option<&str>,
+    command: &str,
+) {
+    let right_pane = pane_in_direction(state, pane_widget, Direction::Right);
+    crate::browser_link::open_in_right_pane(
+        pane_widget,
+        right_pane.as_ref(),
+        || {
+            let Some(new_pane) = split_pane(
+                state,
+                ws_id,
+                pane_widget,
+                gtk::Orientation::Horizontal,
+                SplitPaneOptions {
+                    initial_state: None,
+                    skip_default_tab: true,
+                    inherit_active_directory: false,
+                    new_pane_first: false,
+                    persist: false,
+                    suppress_initial_autostart: true,
+                },
+            ) else {
+                return false;
+            };
+            pane::add_terminal_tab_to_pane_with_command(&new_pane, working_directory, command);
+            if let (Some(source_summary), Some(new_summary)) = (
+                pane::active_surface_summary(pane_widget),
+                pane::active_surface_summary(&new_pane),
+            ) {
+                note_workspace_pane_focus_with_seed(
+                    &mut state.borrow_mut(),
+                    ws_id,
+                    new_summary.pane_id,
+                    Some(source_summary.pane_id),
+                );
+            }
+            true
+        },
+        |target| pane::add_terminal_tab_to_pane_with_command(target, working_directory, command),
     );
 }
 
@@ -11092,6 +11151,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),

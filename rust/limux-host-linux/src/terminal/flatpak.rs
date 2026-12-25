@@ -26,7 +26,7 @@ thread_local! {
     static COMMANDS: RefCell<Commands> = RefCell::default();
 }
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var_os("FLATPAK_ID").is_some_and(|id| id == crate::APP_ID)
 }
 

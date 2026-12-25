@@ -25,6 +25,7 @@ use crate::layout_state::{
     new_tab_id, PaneState, RestorableAgentState, TabContentState, TabState as SavedTabState,
 };
 use crate::link_uri;
+use crate::local_file_link::{self, LocalFileAction};
 use crate::shortcut_config::{NormalizedShortcut, ResolvedShortcutConfig, ShortcutId};
 use crate::tab_activity::TabActivity;
 use crate::terminal::{self, LinkOpenRequest, TerminalCallbacks};
@@ -277,6 +278,7 @@ type PaneEmptyCallback = dyn Fn(&gtk::Widget, PaneEmptyReason);
 type PaneTerminalExitedCallback = dyn Fn(u32, &str, &str, bool);
 type PaneOpenBrowserHereCallback = dyn Fn(&gtk::Widget);
 type PaneOpenUrlInBrowserCallback = dyn Fn(&gtk::Widget, &str);
+type PaneOpenTerminalCommandCallback = dyn Fn(&gtk::Widget, Option<&str>, &str);
 type PaneVisibilityCallback = dyn Fn(&gtk::Widget) -> bool;
 type PaneShortcutStateCallback = dyn Fn() -> Rc<ResolvedShortcutConfig>;
 type PaneShortcutCaptureCallback =
@@ -302,6 +304,7 @@ pub struct PaneCallbacks {
     pub on_desktop_notification: Box<PaneDesktopNotificationCallback>,
     pub on_open_browser_here: Box<PaneOpenBrowserHereCallback>,
     pub on_open_url_in_browser: Box<PaneOpenUrlInBrowserCallback>,
+    pub on_open_terminal_command: Box<PaneOpenTerminalCommandCallback>,
     pub on_open_keybinds: Box<PaneWidgetCallback>,
     pub current_shortcuts: Box<PaneShortcutStateCallback>,
     pub on_capture_shortcut: Rc<PaneShortcutCaptureCallback>,
@@ -1707,6 +1710,7 @@ struct TerminalTabOptions<'a> {
     cwd: Option<&'a str>,
     agent: Option<RestorableAgentState>,
     ssh: Option<crate::ssh_session::SshConnection>,
+    startup_command: Option<&'a str>,
 }
 
 struct BrowserTabOptions<'a> {
@@ -1750,6 +1754,7 @@ fn restore_tabs_from_state(
                     cwd: cwd.as_deref().or(working_directory),
                     agent: agent.clone(),
                     ssh: ssh.as_deref().cloned(),
+                    startup_command: None,
                 }),
                 false,
             ),
@@ -1831,11 +1836,14 @@ fn make_terminal_callbacks(
     let callbacks_for_pwd = internals.callbacks.clone();
     let callbacks_for_browser_here = internals.callbacks.clone();
     let callbacks_for_open_url = internals.callbacks.clone();
+    let callbacks_for_classify = internals.callbacks.clone();
     let callbacks_for_split_right = internals.callbacks.clone();
     let callbacks_for_split_down = internals.callbacks.clone();
     let callbacks_for_keybinds = internals.callbacks.clone();
     let callbacks_for_identity = internals.callbacks.clone();
     let term_cwd_for_pwd = term_cwd.clone();
+    let term_cwd_for_open_url = term_cwd.clone();
+    let term_cwd_for_classify = term_cwd.clone();
     let tid_for_close = tab_id.to_string();
     let tid_for_notification = tab_id.to_string();
     let pane_id = internals.pane_id;
@@ -1945,23 +1953,68 @@ fn make_terminal_callbacks(
         on_open_url: Box::new({
             let pane_outer = internals.pane_outer.clone();
             move |url, request| {
-                let configured_destination = (callbacks_for_open_url.current_config)()
-                    .borrow()
-                    .links
-                    .open_destination;
-                let Some(destination) =
-                    resolved_link_destination(configured_destination, request, url)
+                if link_uri::is_safe_external_url(url) {
+                    let configured_destination = (callbacks_for_open_url.current_config)()
+                        .borrow()
+                        .links
+                        .open_destination;
+                    let Some(destination) =
+                        resolved_link_destination(configured_destination, request, url)
+                    else {
+                        eprintln!("limux: refusing external URL request {request:?}: {url}");
+                        return;
+                    };
+                    let pane_widget: gtk::Widget = pane_outer.clone().upcast();
+                    if destination == LinkOpenDestination::BrowserTab {
+                        (callbacks_for_open_url.on_open_url_in_browser)(&pane_widget, url);
+                    } else {
+                        open_url_in_external_browser(url);
+                    }
+                    return;
+                }
+                let cwd = term_cwd_for_open_url.borrow().clone();
+                let cwd_path = cwd.as_deref().map(Path::new);
+                let Some(target) = local_file_link::classify_local_link(url, cwd_path, is_ssh)
                 else {
-                    eprintln!("limux: refusing to open URL with unrecognized scheme: {url}");
+                    eprintln!("limux: refusing to open link: {url:?}");
                     return;
                 };
-                let pane_widget: gtk::Widget = pane_outer.clone().upcast();
-                if destination == LinkOpenDestination::BrowserTab {
-                    (callbacks_for_open_url.on_open_url_in_browser)(&pane_widget, url);
-                } else {
-                    open_url_in_external_browser(url);
-                }
+                let files_config = (callbacks_for_open_url.current_config)()
+                    .borrow()
+                    .files
+                    .clone();
+                let action = match request {
+                    LinkOpenRequest::ShowInFolder => LocalFileAction::ShowInFolder,
+                    LinkOpenRequest::DefaultApp => LocalFileAction::DefaultApp,
+                    LinkOpenRequest::Configured | LinkOpenRequest::Destination(_) => {
+                        LocalFileAction::Configured
+                    }
+                };
+                let pane_widget = pane_outer.upcast_ref::<gtk::Widget>();
+                local_file_link::open_local_target(
+                    pane_widget,
+                    &target,
+                    action,
+                    cwd_path,
+                    &files_config,
+                    |dir, command| {
+                        (callbacks_for_open_url.on_open_terminal_command)(
+                            pane_widget,
+                            dir,
+                            command,
+                        );
+                    },
+                );
             }
+        }),
+        classify_local_file_link: Box::new(move |url| {
+            let cwd = term_cwd_for_classify.borrow().clone();
+            let files_config = (callbacks_for_classify.current_config)()
+                .borrow()
+                .files
+                .clone();
+            local_file_link::classify_local_link(url, cwd.as_deref().map(Path::new), is_ssh)
+                .map(|target| local_file_link::menu_kind(&target, &files_config))
         }),
         on_open_browser_here: Box::new({
             let pane_outer = internals.pane_outer.clone();
@@ -2054,6 +2107,7 @@ fn resolved_link_destination(
     let destination = match request {
         LinkOpenRequest::Configured => configured,
         LinkOpenRequest::Destination(destination) => destination,
+        LinkOpenRequest::DefaultApp | LinkOpenRequest::ShowInFolder => return None,
     }
     .effective(cfg!(feature = "webkit"));
     if destination == LinkOpenDestination::BrowserTab && !link_uri::is_embedded_browser_url(url) {
@@ -2062,7 +2116,7 @@ fn resolved_link_destination(
     Some(destination)
 }
 
-fn spawn_xdg_open(url: &str) {
+pub(crate) fn spawn_xdg_open(url: &str) {
     // Fallback: spawn xdg-open. Loses activation but at least delivers the URL
     // in AppImage / sandboxed contexts where the bundled GIO can't dispatch.
     // Reap the child in a detached thread — xdg-open exits as soon as it
@@ -2533,11 +2587,10 @@ fn add_terminal_tab_inner(
     }
     let suppress_autostart = internals.callbacks.suppress_next_autostart.replace(false);
     let (startup_command, workspace_autostart_command) = select_terminal_commands(
-        internals
-            .callbacks
-            .initial_command
-            .borrow_mut()
-            .take()
+        options
+            .as_ref()
+            .and_then(|value| value.startup_command.map(str::to_string))
+            .or_else(|| internals.callbacks.initial_command.borrow_mut().take())
             .or_else(|| ssh.as_ref().map(|ssh| ssh.command()))
             .or(restored_agent_command),
         internals.callbacks.autostart_command.borrow().clone(),
@@ -3050,6 +3103,33 @@ pub fn add_terminal_tab_to_pane(pane_widget: &gtk::Widget) {
 pub fn add_terminal_tab_to_pane_in_directory(pane_widget: &gtk::Widget, directory: Option<&str>) {
     if let Some(internals) = find_pane_internals(pane_widget) {
         add_terminal_tab_inner(&internals, directory, None, true);
+    }
+}
+
+pub fn add_terminal_tab_to_pane_with_command(
+    pane_widget: &gtk::Widget,
+    directory: Option<&str>,
+    command: &str,
+) {
+    if let Some(internals) = find_pane_internals(pane_widget) {
+        let dir = directory
+            .map(str::to_string)
+            .or_else(|| internals.working_directory.borrow().clone());
+        add_terminal_tab_inner(
+            &internals,
+            dir.as_deref(),
+            Some(TerminalTabOptions {
+                id: None,
+                custom_name: None,
+                pinned: false,
+                cwd: dir.as_deref(),
+                agent: None,
+                ssh: None,
+                startup_command: Some(command),
+            }),
+            true,
+        );
+        (internals.callbacks.on_state_changed)();
     }
 }
 
@@ -5866,14 +5946,31 @@ mod tests {
             ),
             Some(LinkOpenDestination::DefaultBrowser)
         );
-        assert_eq!(
-            resolved_link_destination(
-                LinkOpenDestination::DefaultBrowser,
-                LinkOpenRequest::Configured,
-                "file:///etc/passwd",
-            ),
-            None
-        );
+        for non_external in ["file:///etc/passwd", "/etc/passwd", "src/main.rs:42"] {
+            assert_eq!(
+                resolved_link_destination(
+                    LinkOpenDestination::DefaultBrowser,
+                    LinkOpenRequest::Configured,
+                    non_external,
+                ),
+                None,
+                "expected None for {non_external}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_link_destination_rejects_non_browser_file_requests() {
+        for request in [LinkOpenRequest::DefaultApp, LinkOpenRequest::ShowInFolder] {
+            assert_eq!(
+                resolved_link_destination(
+                    LinkOpenDestination::BrowserTab,
+                    request,
+                    "https://example.com",
+                ),
+                None
+            );
+        }
     }
 
     #[test]
@@ -5913,6 +6010,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -6060,6 +6158,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -6187,6 +6286,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -6321,6 +6421,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -6478,6 +6579,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -6634,6 +6736,7 @@ mod tests {
                 on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                 on_open_browser_here: Box::new(|_| {}),
                 on_open_url_in_browser: Box::new(|_, _| {}),
+                on_open_terminal_command: Box::new(|_, _, _| {}),
                 on_open_keybinds: Box::new(|_| {}),
                 current_shortcuts: Box::new(move || shortcuts.clone()),
                 on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -6716,6 +6819,7 @@ mod tests {
             on_desktop_notification: Box::new(|_, _, _, _, _| {}),
             on_open_browser_here: Box::new(|_| {}),
             on_open_url_in_browser: Box::new(|_, _| {}),
+            on_open_terminal_command: Box::new(|_, _, _| {}),
             on_open_keybinds: Box::new(|_| {}),
             current_shortcuts: Box::new({
                 let shortcuts = shortcuts.clone();
@@ -6821,6 +6925,7 @@ mod tests {
             on_desktop_notification: Box::new(|_, _, _, _, _| {}),
             on_open_browser_here: Box::new(|_| {}),
             on_open_url_in_browser: Box::new(|_, _| {}),
+            on_open_terminal_command: Box::new(|_, _, _| {}),
             on_open_keybinds: Box::new(|_| {}),
             current_shortcuts: Box::new({
                 let shortcuts = shortcuts.clone();
@@ -6950,6 +7055,7 @@ mod tests {
             on_desktop_notification: Box::new(|_, _, _, _, _| {}),
             on_open_browser_here: Box::new(|_| {}),
             on_open_url_in_browser: Box::new(|_, _| {}),
+            on_open_terminal_command: Box::new(|_, _, _| {}),
             on_open_keybinds: Box::new(|_| {}),
             current_shortcuts: Box::new({
                 let shortcuts = shortcuts.clone();

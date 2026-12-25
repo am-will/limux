@@ -41,6 +41,7 @@ impl Fixture {
                     on_desktop_notification: Box::new(|_, _, _, _, _| {}),
                     on_open_browser_here: Box::new(|_| {}),
                     on_open_url_in_browser: Box::new(|_, _| {}),
+                    on_open_terminal_command: Box::new(|_, _, _| {}),
                     on_open_keybinds: Box::new(|_| {}),
                     current_shortcuts: Box::new(move || shortcuts_for_callback.clone()),
                     on_capture_shortcut: Rc::new(|_, _| Err(String::new())),
@@ -91,6 +92,7 @@ impl Fixture {
                 cwd: Some(self.directory.path().to_str().unwrap()),
                 agent: None,
                 ssh: Some(connection),
+                startup_command: None,
             }),
             true,
         );
@@ -121,6 +123,7 @@ impl Fixture {
                 cwd: Some(self.directory.path().to_str().unwrap()),
                 agent: None,
                 ssh: None,
+                startup_command: None,
             }),
             true,
         );
@@ -709,6 +712,7 @@ fn restart_replays_workspace_autostart() {
             cwd: Some(directory),
             agent: None,
             ssh: None,
+            startup_command: None,
         }),
         true,
     );

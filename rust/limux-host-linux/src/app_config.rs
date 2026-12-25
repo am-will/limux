@@ -88,6 +88,8 @@ pub struct AppConfig {
     #[serde(skip)]
     pub links: LinkConfig,
     #[serde(skip)]
+    pub files: FileOpenConfig,
+    #[serde(skip)]
     pub font_size: Option<f32>,
     #[serde(skip)]
     pub terminal_font: TerminalFontConfig,
@@ -363,6 +365,111 @@ pub struct LinkConfig {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileOpenHandler {
+    #[default]
+    SystemDefault,
+    Environment,
+    CustomCommand,
+}
+
+impl FileOpenHandler {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemDefault => "system_default",
+            Self::Environment => "environment",
+            Self::CustomCommand => "custom_command",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "system_default" => Some(Self::SystemDefault),
+            "environment" => Some(Self::Environment),
+            "custom_command" => Some(Self::CustomCommand),
+            _ => None,
+        }
+    }
+
+    pub fn labels() -> &'static [&'static str] {
+        &[
+            "Default app",
+            "Environment ($VISUAL / $EDITOR / $PAGER)",
+            "Custom command",
+        ]
+    }
+
+    pub fn dropdown_index(self) -> u32 {
+        match self {
+            Self::SystemDefault => 0,
+            Self::Environment => 1,
+            Self::CustomCommand => 2,
+        }
+    }
+
+    pub fn from_dropdown_index(index: u32) -> Self {
+        match index {
+            1 => Self::Environment,
+            2 => Self::CustomCommand,
+            _ => Self::SystemDefault,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorLaunchMode {
+    #[default]
+    Auto,
+    External,
+    TerminalSplit,
+}
+
+impl EditorLaunchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::External => "external",
+            Self::TerminalSplit => "terminal_split",
+        }
+    }
+
+    fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "external" => Some(Self::External),
+            "terminal_split" => Some(Self::TerminalSplit),
+            _ => None,
+        }
+    }
+
+    pub fn labels() -> &'static [&'static str] {
+        &["Auto", "External app", "Terminal split"]
+    }
+
+    pub fn dropdown_index(self) -> u32 {
+        match self {
+            Self::Auto => 0,
+            Self::External => 1,
+            Self::TerminalSplit => 2,
+        }
+    }
+
+    pub fn from_dropdown_index(index: u32) -> Self {
+        match index {
+            1 => Self::External,
+            2 => Self::TerminalSplit,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileOpenConfig {
+    pub handler: FileOpenHandler,
+    pub command: String,
+    pub launch_mode: EditorLaunchMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotificationSound {
     #[default]
     Default,
@@ -601,6 +708,26 @@ fn parse_app_config_value(root: &Value) -> AppConfig {
         .and_then(LinkOpenDestination::from_str)
         .unwrap_or_default();
 
+    let files_obj = root.get("files").and_then(Value::as_object);
+    let files = FileOpenConfig {
+        handler: files_obj
+            .and_then(|files| files.get("handler"))
+            .and_then(Value::as_str)
+            .and_then(FileOpenHandler::from_str)
+            .unwrap_or_default(),
+        command: files_obj
+            .and_then(|files| files.get("command"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
+        launch_mode: files_obj
+            .and_then(|files| files.get("launch_mode"))
+            .and_then(Value::as_str)
+            .and_then(EditorLaunchMode::from_str)
+            .unwrap_or_default(),
+    };
+
     let font_size = root
         .get("font_size")
         .and_then(Value::as_f64)
@@ -671,6 +798,7 @@ fn parse_app_config_value(root: &Value) -> AppConfig {
             tab_activity_seconds,
         },
         links: LinkConfig { open_destination },
+        files,
         font_size,
         terminal_font: TerminalFontConfig::from_json(root.get("terminal_font")),
         hooks: GuiHooksConfig::from_value(root.get("hooks")),
@@ -831,6 +959,19 @@ fn config_to_map(config: &AppConfig) -> Map<String, Value> {
         "links".to_string(),
         json!({ "open_destination": config.links.open_destination.as_str() }),
     );
+
+    if config.files != FileOpenConfig::default() {
+        let mut files = Map::new();
+        files.insert("handler".to_string(), json!(config.files.handler.as_str()));
+        if !config.files.command.is_empty() {
+            files.insert("command".to_string(), json!(config.files.command));
+        }
+        files.insert(
+            "launch_mode".to_string(),
+            json!(config.files.launch_mode.as_str()),
+        );
+        root.insert("files".to_string(), Value::Object(files));
+    }
 
     if let Some(size) = config.font_size {
         root.insert("font_size".to_string(), json!(size));
@@ -1642,6 +1783,70 @@ mod tests {
             parsed["links"]["open_destination"],
             Value::String("browser_tab".to_string())
         );
+    }
+
+    #[test]
+    fn files_config_round_trips_falls_back_on_invalid_and_preserves_unknown_keys() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = settings_path_in(dir.path());
+        fs::create_dir_all(path.parent().expect("config dir")).expect("create config dir");
+        fs::write(
+            &path,
+            r#"{
+  "files": {
+    "handler": "invalid",
+    "command": "  nvim -u NONE  ",
+    "launch_mode": "bogus",
+    "extra_user_key": true
+  }
+}"#,
+        )
+        .expect("seed config");
+
+        let loaded = load_from_path(&path);
+        assert_eq!(
+            loaded.config.files,
+            FileOpenConfig {
+                handler: FileOpenHandler::SystemDefault,
+                command: "nvim -u NONE".to_string(),
+                launch_mode: EditorLaunchMode::Auto,
+            }
+        );
+
+        let mut updated = loaded.config.clone();
+        updated.files = FileOpenConfig {
+            handler: FileOpenHandler::CustomCommand,
+            command: "code".to_string(),
+            launch_mode: EditorLaunchMode::TerminalSplit,
+        };
+        save_to_path(&path, &loaded.config, &updated).expect("save files config");
+
+        let reloaded = load_from_path(&path);
+        assert_eq!(reloaded.config.files, updated.files);
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read config")).unwrap();
+        assert_eq!(parsed["files"]["extra_user_key"], Value::Bool(true));
+
+        let mut cleared = reloaded.config.clone();
+        cleared.files = FileOpenConfig::default();
+        save_to_path(&path, &reloaded.config, &cleared).expect("clear files config");
+        let parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read config")).unwrap();
+        assert_eq!(parsed["files"]["extra_user_key"], Value::Bool(true));
+        assert!(parsed["files"].get("handler").is_none());
+        assert!(parsed["files"].get("command").is_none());
+        assert!(parsed["files"].get("launch_mode").is_none());
+
+        let clean_path = dir.path().join("clean.json");
+        let custom = AppConfig {
+            files: updated.files,
+            ..Default::default()
+        };
+        save_over(&clean_path, &custom).expect("save custom files");
+        save_to_path(&clean_path, &custom, &AppConfig::default()).expect("clear files");
+        let clean_parsed: Value =
+            serde_json::from_str(&fs::read_to_string(&clean_path).expect("read clean")).unwrap();
+        assert!(clean_parsed.get("files").is_none());
     }
 
     #[test]

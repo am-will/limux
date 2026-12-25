@@ -6,8 +6,9 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use crate::app_config::{
-    AppConfig, ColorScheme, LinkOpenDestination, NotificationSound, UiScale, UiTheme, UnreadColor,
-    WindowControlsSide, DEFAULT_UI_SCALE, MAX_TAB_ACTIVITY_SECONDS, MIN_TAB_ACTIVITY_SECONDS,
+    AppConfig, ColorScheme, EditorLaunchMode, FileOpenHandler, LinkOpenDestination,
+    NotificationSound, UiScale, UiTheme, UnreadColor, WindowControlsSide, DEFAULT_UI_SCALE,
+    MAX_TAB_ACTIVITY_SECONDS, MIN_TAB_ACTIVITY_SECONDS,
 };
 use crate::gui_hooks::{GuiHook, GuiHookEvent, GuiHooksConfig};
 use crate::keybind_editor;
@@ -630,6 +631,51 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
     link_destination_row.set_activatable_widget(Some(&link_destination_dropdown));
     group.add(&link_destination_row);
 
+    let initial_files = input.config.borrow().files.clone();
+    let file_handler_row = adw::ActionRow::builder()
+        .title("Open text files with")
+        .subtitle("Choose whether text, code, and script file links use the default app, $VISUAL/$EDITOR/$PAGER, or a custom command")
+        .build();
+    file_handler_row.set_title_lines(1);
+    file_handler_row.set_subtitle_lines(2);
+    let file_handler_dropdown = gtk::DropDown::from_strings(FileOpenHandler::labels());
+    file_handler_dropdown.set_selected(initial_files.handler.dropdown_index());
+    file_handler_dropdown.set_valign(gtk::Align::Center);
+    file_handler_row.add_suffix(&file_handler_dropdown);
+    file_handler_row.set_activatable_widget(Some(&file_handler_dropdown));
+    group.add(&file_handler_row);
+
+    let file_command_row = adw::ActionRow::builder()
+        .title("Editor command")
+        .subtitle("Command used to open text files (e.g. code, zed, nvim, bat)")
+        .build();
+    file_command_row.set_title_lines(1);
+    file_command_row.set_subtitle_lines(2);
+    let file_command_entry = gtk::Entry::builder()
+        .text(initial_files.command.as_str())
+        .placeholder_text("e.g. code, nvim, bat")
+        .hexpand(true)
+        .valign(gtk::Align::Center)
+        .build();
+    file_command_row.add_suffix(&file_command_entry);
+    file_command_row.set_activatable_widget(Some(&file_command_entry));
+    file_command_row.set_visible(initial_files.handler == FileOpenHandler::CustomCommand);
+    group.add(&file_command_row);
+
+    let file_launch_mode_row = adw::ActionRow::builder()
+        .title("Run editor in")
+        .subtitle("Auto opens known terminal editors and pagers in a split tab and launches GUI editors externally")
+        .build();
+    file_launch_mode_row.set_title_lines(1);
+    file_launch_mode_row.set_subtitle_lines(2);
+    let file_launch_mode_dropdown = gtk::DropDown::from_strings(EditorLaunchMode::labels());
+    file_launch_mode_dropdown.set_selected(initial_files.launch_mode.dropdown_index());
+    file_launch_mode_dropdown.set_valign(gtk::Align::Center);
+    file_launch_mode_row.add_suffix(&file_launch_mode_dropdown);
+    file_launch_mode_row.set_activatable_widget(Some(&file_launch_mode_dropdown));
+    file_launch_mode_row.set_visible(initial_files.handler != FileOpenHandler::SystemDefault);
+    group.add(&file_launch_mode_row);
+
     let scale_row = adw::ActionRow::builder()
         .title("Interface scale")
         .subtitle("Scale Limux sidebar, pane header, and settings text")
@@ -925,6 +971,86 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
             })
             .links
             .open_destination
+            .dropdown_index();
+            if dropdown.selected() != effective {
+                syncing.set(true);
+                dropdown.set_selected(effective);
+                syncing.set(false);
+            }
+        });
+    }
+    {
+        let config = input.config.clone();
+        let on_changed = input.on_config_changed.clone();
+        let syncing = Rc::new(Cell::new(false));
+        let command_row = file_command_row.clone();
+        let launch_mode_row = file_launch_mode_row.clone();
+        file_handler_dropdown.connect_selected_notify(move |dropdown| {
+            if syncing.get() {
+                return;
+            }
+            let handler = FileOpenHandler::from_dropdown_index(dropdown.selected());
+            if handler == config.borrow().files.handler {
+                return;
+            }
+            let effective = apply_config_change(&config, &*on_changed, move |c| {
+                c.files.handler = handler;
+            })
+            .files
+            .handler;
+            if dropdown.selected() != effective.dropdown_index() {
+                syncing.set(true);
+                dropdown.set_selected(effective.dropdown_index());
+                syncing.set(false);
+            }
+            command_row.set_visible(effective == FileOpenHandler::CustomCommand);
+            launch_mode_row.set_visible(effective != FileOpenHandler::SystemDefault);
+        });
+    }
+    {
+        let config = input.config.clone();
+        let on_changed = input.on_config_changed.clone();
+        let syncing = Rc::new(Cell::new(false));
+        file_command_entry.connect_text_notify(move |entry| {
+            if syncing.get() {
+                return;
+            }
+            let trimmed = entry.text().trim().to_string();
+            if trimmed == config.borrow().files.command {
+                return;
+            }
+            let effective = apply_config_change(&config, &*on_changed, {
+                let trimmed = trimmed.clone();
+                move |c| {
+                    c.files.command = trimmed;
+                }
+            })
+            .files
+            .command;
+            if effective != trimmed {
+                syncing.set(true);
+                entry.set_text(&effective);
+                syncing.set(false);
+            }
+        });
+    }
+    {
+        let config = input.config.clone();
+        let on_changed = input.on_config_changed.clone();
+        let syncing = Rc::new(Cell::new(false));
+        file_launch_mode_dropdown.connect_selected_notify(move |dropdown| {
+            if syncing.get() {
+                return;
+            }
+            let launch_mode = EditorLaunchMode::from_dropdown_index(dropdown.selected());
+            if launch_mode == config.borrow().files.launch_mode {
+                return;
+            }
+            let effective = apply_config_change(&config, &*on_changed, move |c| {
+                c.files.launch_mode = launch_mode;
+            })
+            .files
+            .launch_mode
             .dropdown_index();
             if dropdown.selected() != effective {
                 syncing.set(true);
