@@ -1837,6 +1837,8 @@ fn make_terminal_callbacks(
     let callbacks_for_keybinds = internals.callbacks.clone();
     let callbacks_for_identity = internals.callbacks.clone();
     let term_cwd_for_pwd = term_cwd.clone();
+    let term_cwd_for_open_url = term_cwd.clone();
+    let term_cwd_for_classify = term_cwd.clone();
     let tid_for_close = tab_id.to_string();
     let tid_for_notification = tab_id.to_string();
     let pane_id = internals.pane_id;
@@ -1946,39 +1948,46 @@ fn make_terminal_callbacks(
         on_open_url: Box::new({
             let pane_outer = internals.pane_outer.clone();
             move |url, request| {
-                if local_file_link::is_file_url(url) {
-                    let Some(target) = local_file_link::classify_local_file_url(url, is_ssh) else {
-                        eprintln!("limux: refusing to open local file URL: {url:?}");
+                if link_uri::is_safe_external_url(url) {
+                    let configured_destination = (callbacks_for_open_url.current_config)()
+                        .borrow()
+                        .links
+                        .open_destination;
+                    let Some(destination) =
+                        resolved_link_destination(configured_destination, request, url)
+                    else {
+                        eprintln!("limux: refusing external URL request {request:?}: {url}");
                         return;
                     };
-                    let pane_widget = pane_outer.upcast_ref::<gtk::Widget>();
-                    if request == LinkOpenRequest::ShowInFolder {
-                        local_file_link::show_local_file_in_folder(pane_widget, &target);
+                    let pane_widget: gtk::Widget = pane_outer.clone().upcast();
+                    if destination == LinkOpenDestination::BrowserTab {
+                        (callbacks_for_open_url.on_open_url_in_browser)(&pane_widget, url);
                     } else {
-                        local_file_link::open_local_file(pane_widget, &target);
+                        open_url_in_external_browser(url);
                     }
                     return;
                 }
-                let configured_destination = (callbacks_for_open_url.current_config)()
-                    .borrow()
-                    .links
-                    .open_destination;
-                let Some(destination) =
-                    resolved_link_destination(configured_destination, request, url)
-                else {
-                    eprintln!("limux: refusing to open URL with unrecognized scheme: {url}");
+                let cwd = term_cwd_for_open_url.borrow().clone();
+                let Some(target) = local_file_link::classify_local_link(
+                    url,
+                    cwd.as_deref().map(Path::new),
+                    is_ssh,
+                ) else {
+                    eprintln!("limux: refusing to open link: {url:?}");
                     return;
                 };
-                let pane_widget: gtk::Widget = pane_outer.clone().upcast();
-                if destination == LinkOpenDestination::BrowserTab {
-                    (callbacks_for_open_url.on_open_url_in_browser)(&pane_widget, url);
+                let pane_widget = pane_outer.upcast_ref::<gtk::Widget>();
+                if request == LinkOpenRequest::ShowInFolder {
+                    local_file_link::show_local_file_in_folder(pane_widget, &target);
                 } else {
-                    open_url_in_external_browser(url);
+                    local_file_link::open_local_file(pane_widget, &target);
                 }
             }
         }),
         classify_local_file_link: Box::new(move |url| {
-            local_file_link::classify_local_file_url(url, is_ssh).map(|target| target.kind())
+            let cwd = term_cwd_for_classify.borrow().clone();
+            local_file_link::classify_local_link(url, cwd.as_deref().map(Path::new), is_ssh)
+                .map(|target| target.kind())
         }),
         on_open_browser_here: Box::new({
             let pane_outer = internals.pane_outer.clone();
@@ -5884,14 +5893,17 @@ mod tests {
             ),
             Some(LinkOpenDestination::DefaultBrowser)
         );
-        assert_eq!(
-            resolved_link_destination(
-                LinkOpenDestination::DefaultBrowser,
-                LinkOpenRequest::Configured,
-                "file:///etc/passwd",
-            ),
-            None
-        );
+        for non_external in ["file:///etc/passwd", "/etc/passwd", "src/main.rs:42"] {
+            assert_eq!(
+                resolved_link_destination(
+                    LinkOpenDestination::DefaultBrowser,
+                    LinkOpenRequest::Configured,
+                    non_external,
+                ),
+                None,
+                "expected None for {non_external}"
+            );
+        }
     }
 
     #[test]

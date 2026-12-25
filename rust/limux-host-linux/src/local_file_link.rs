@@ -176,6 +176,38 @@ const SAFE_MEDIA_AND_PDF_MIMES: &[&str] = &[
     "application/pdf",
 ];
 
+const BLOCKED_URI_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "cid",
+    "data",
+    "file",
+    "ftp",
+    "ftps",
+    "geo",
+    "git",
+    "http",
+    "https",
+    "irc",
+    "ircs",
+    "javascript",
+    "magnet",
+    "mailto",
+    "mid",
+    "news",
+    "nfs",
+    "sftp",
+    "smb",
+    "sms",
+    "ssh",
+    "tel",
+    "telnet",
+    "urn",
+    "vbscript",
+    "ws",
+    "wss",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalFileKind {
     Directory,
@@ -196,7 +228,7 @@ impl LocalFileTarget {
     }
 }
 
-pub fn is_file_url(url: &str) -> bool {
+fn is_file_url(url: &str) -> bool {
     url.get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
 }
@@ -264,20 +296,230 @@ fn from_hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-pub fn classify_local_file_url(url: &str, is_ssh: bool) -> Option<LocalFileTarget> {
-    classify_local_file_url_with_host(url, is_ssh, &glib::host_name())
+pub fn classify_local_link(raw: &str, cwd: Option<&Path>, is_ssh: bool) -> Option<LocalFileTarget> {
+    if is_ssh {
+        return None;
+    }
+    let home_dir = (raw.starts_with('~') || raw.starts_with("$HOME"))
+        .then(dirs::home_dir)
+        .flatten();
+    classify_local_link_with_context(raw, cwd, is_ssh, &glib::host_name(), home_dir.as_deref())
 }
 
-fn classify_local_file_url_with_host(
-    url: &str,
+fn classify_local_link_with_context(
+    raw: &str,
+    cwd: Option<&Path>,
     is_ssh: bool,
     local_hostname: &str,
+    home_dir: Option<&Path>,
 ) -> Option<LocalFileTarget> {
     if is_ssh {
         return None;
     }
-    let path = parse_local_file_url(url, local_hostname)?;
-    classify_local_path(&path)
+    if is_file_url(raw) {
+        let path = parse_local_file_url(raw, local_hostname)?;
+        return classify_local_path(&path);
+    }
+    resolve_plain_local_path(raw, cwd, home_dir)
+}
+
+fn resolve_plain_local_path(
+    raw: &str,
+    cwd: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<LocalFileTarget> {
+    if raw.is_empty()
+        || raw.bytes().any(|b| b.is_ascii_control())
+        || raw.trim_end_matches(' ').is_empty()
+    {
+        return None;
+    }
+    let cwd = cwd.filter(|dir| dir.is_absolute());
+    let home_dir = home_dir.filter(|dir| dir.is_absolute());
+    let mut git_root = None;
+    for spelling in plain_path_spellings(raw) {
+        if looks_like_uri_or_host_port(spelling) {
+            continue;
+        }
+        for candidate in strip_line_col_candidates(spelling) {
+            if let Some(target) = resolve_candidate_path(candidate, cwd, home_dir, &mut git_root) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+fn looks_like_uri_or_host_port(s: &str) -> bool {
+    let s = s.trim_start();
+    if s.starts_with("//") || is_bare_localhost_port(s) {
+        return true;
+    }
+    if let Some((scheme, rest)) = s.split_once(':') {
+        if is_rfc3986_scheme(scheme) {
+            return rest.starts_with("//")
+                || BLOCKED_URI_SCHEMES
+                    .iter()
+                    .any(|&blocked| scheme.eq_ignore_ascii_case(blocked))
+                || !is_line_col_suffix(rest);
+        }
+    }
+    false
+}
+
+fn is_bare_localhost_port(s: &str) -> bool {
+    const LOCALHOST_SUFFIX: &str = ".localhost";
+    let Some((host, rest)) = s.split_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return false;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let is_localhost = host.eq_ignore_ascii_case("localhost")
+        || (host.len() > LOCALHOST_SUFFIX.len()
+            && host[host.len() - LOCALHOST_SUFFIX.len()..].eq_ignore_ascii_case(LOCALHOST_SUFFIX));
+    if !is_localhost {
+        return false;
+    }
+    let port = rest.split(['/', '?', '#', ':']).next().unwrap_or("");
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_rfc3986_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn plain_path_spellings(raw: &str) -> impl Iterator<Item = &str> {
+    let trimmed = raw.trim_end_matches(' ');
+    let has_trailing_spaces = trimmed.len() < raw.len();
+    let depunctuated = has_trailing_spaces
+        .then(|| {
+            let stem = trimmed.strip_suffix(['.', ','])?;
+            let valid = !stem.is_empty()
+                && (!trimmed.ends_with('.') || (!stem.ends_with('/') && !stem.ends_with('.')));
+            valid.then_some(stem)
+        })
+        .flatten();
+    [
+        Some(raw),
+        has_trailing_spaces.then_some(trimmed),
+        depunctuated,
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn is_u32_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+}
+
+fn is_positive_u32(s: &str) -> bool {
+    is_u32_digits(s) && s.bytes().any(|b| b != b'0')
+}
+
+fn is_line_col_suffix(rest: &str) -> bool {
+    is_positive_u32(rest)
+        || rest
+            .split_once(':')
+            .is_some_and(|(line, col)| is_positive_u32(line) && is_u32_digits(col))
+}
+
+fn strip_line_col_candidates(spelling: &str) -> impl Iterator<Item = &str> {
+    let line_col_base = spelling.rsplit_once(':').and_then(|(head, col)| {
+        if !is_u32_digits(col) {
+            return None;
+        }
+        let (base, line) = head.rsplit_once(':')?;
+        (!base.is_empty() && is_positive_u32(line)).then_some(base)
+    });
+    let line_base = spelling
+        .rsplit_once(':')
+        .and_then(|(base, line)| (!base.is_empty() && is_positive_u32(line)).then_some(base));
+    [Some(spelling), line_col_base, line_base]
+        .into_iter()
+        .flatten()
+}
+
+fn match_prefixed_path(
+    candidate: &str,
+    prefix: &str,
+    base: Option<&Path>,
+) -> Option<Option<PathBuf>> {
+    if candidate == prefix {
+        return Some(base.map(Path::to_path_buf));
+    }
+    let rest = candidate.strip_prefix(prefix)?.strip_prefix('/')?;
+    if rest.starts_with('/') {
+        return Some(None);
+    }
+    Some(base.map(|dir| dir.join(rest)))
+}
+
+fn is_dot_relative(s: &str) -> bool {
+    matches!(s, "." | "..") || s.starts_with("./") || s.starts_with("../")
+}
+
+fn resolve_candidate_path(
+    candidate: &str,
+    cwd: Option<&Path>,
+    home_dir: Option<&Path>,
+    git_root: &mut Option<Option<PathBuf>>,
+) -> Option<LocalFileTarget> {
+    if candidate.starts_with('/') {
+        return classify_local_path(Path::new(candidate));
+    }
+    for (prefix, base) in [("~", home_dir), ("$HOME", home_dir), ("$PWD", cwd)] {
+        if let Some(expanded) = match_prefixed_path(candidate, prefix, base) {
+            return expanded.and_then(|path| classify_local_path(&path));
+        }
+    }
+
+    let cwd = cwd?;
+    if let Some(target) = classify_local_path(&cwd.join(candidate)) {
+        return Some(target);
+    }
+    if !is_dot_relative(candidate) {
+        if let Some(root) = cached_git_root(cwd, git_root) {
+            if let Some(target) = classify_local_path(&root.join(candidate)) {
+                return Some(target);
+            }
+        }
+    }
+    let diff_rel = strip_git_diff_prefix(candidate)?;
+    if let Some(target) = classify_local_path(&cwd.join(diff_rel)) {
+        return Some(target);
+    }
+    cached_git_root(cwd, git_root).and_then(|root| classify_local_path(&root.join(diff_rel)))
+}
+
+fn cached_git_root<'a>(cwd: &Path, cache: &'a mut Option<Option<PathBuf>>) -> Option<&'a Path> {
+    cache
+        .get_or_insert_with(|| find_git_root_ancestor(cwd))
+        .as_deref()
+}
+
+fn find_git_root_ancestor(cwd: &Path) -> Option<PathBuf> {
+    for ancestor in cwd.ancestors() {
+        if fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return (ancestor != cwd).then(|| ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn strip_git_diff_prefix(candidate: &str) -> Option<&str> {
+    let rest = candidate
+        .strip_prefix("a/")
+        .or_else(|| candidate.strip_prefix("b/"))?;
+    (!rest.is_empty() && !rest.starts_with('/') && !is_dot_relative(rest)).then_some(rest)
 }
 
 fn classify_local_path(original_path: &Path) -> Option<LocalFileTarget> {
@@ -569,6 +811,14 @@ mod tests {
     fn write_file(path: &Path, contents: &[u8], mode: u32) {
         fs::write(path, contents).unwrap();
         fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn classify_local_file_url_with_host(
+        url: &str,
+        is_ssh: bool,
+        local_hostname: &str,
+    ) -> Option<LocalFileTarget> {
+        classify_local_link_with_context(url, None, is_ssh, local_hostname, None)
     }
 
     #[test]
@@ -955,5 +1205,657 @@ mod tests {
         let resolved =
             classify_local_file_url_with_host(&file_url_for(&fifo), false, "workstation").unwrap();
         assert_eq!(resolved.kind, LocalFileKind::Special);
+    }
+
+    fn classify_plain(
+        raw: &str,
+        cwd: Option<&Path>,
+        home_dir: Option<&Path>,
+    ) -> Option<LocalFileTarget> {
+        classify_local_link_with_context(raw, cwd, false, "workstation", home_dir)
+    }
+
+    #[test]
+    fn classifies_absolute_and_expanded_plain_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        let spaced = dir.path().join("my folder");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&spaced).unwrap();
+
+        let home_notes = home.join("notes.txt");
+        let cwd_notes = cwd.join("notes.txt");
+        let spaced_notes = spaced.join("notes.txt");
+        let link = dir.path().join("notes-link.txt");
+        write_file(&home_notes, b"home\n", 0o644);
+        write_file(&cwd_notes, b"cwd\n", 0o644);
+        write_file(&spaced_notes, b"spaced\n", 0o644);
+        symlink(&cwd_notes, &link).unwrap();
+
+        let expected = |path: &Path, kind| {
+            Some(LocalFileTarget {
+                path: fs::canonicalize(path).unwrap(),
+                kind,
+            })
+        };
+
+        assert_eq!(
+            classify_plain("/", None, None),
+            Some(LocalFileTarget {
+                path: PathBuf::from("/"),
+                kind: LocalFileKind::Directory,
+            })
+        );
+        assert_eq!(
+            classify_plain(&spaced_notes.to_string_lossy(), None, None),
+            expected(&spaced_notes, LocalFileKind::SafeFile)
+        );
+        assert_eq!(
+            classify_plain(&spaced.to_string_lossy(), None, None),
+            expected(&spaced, LocalFileKind::Directory)
+        );
+        assert_eq!(
+            classify_plain(&link.to_string_lossy(), None, None),
+            expected(&cwd_notes, LocalFileKind::SafeFile)
+        );
+
+        assert_eq!(
+            classify_local_link("/", None, false),
+            Some(LocalFileTarget {
+                path: PathBuf::from("/"),
+                kind: LocalFileKind::Directory,
+            })
+        );
+        assert_eq!(classify_local_link("/", None, true), None);
+
+        for (raw, target) in [
+            ("~", expected(&home, LocalFileKind::Directory)),
+            ("~/", expected(&home, LocalFileKind::Directory)),
+            (
+                "~/notes.txt",
+                expected(&home_notes, LocalFileKind::SafeFile),
+            ),
+            (
+                "~/notes.txt:42",
+                expected(&home_notes, LocalFileKind::SafeFile),
+            ),
+            ("$HOME", expected(&home, LocalFileKind::Directory)),
+            ("$HOME/", expected(&home, LocalFileKind::Directory)),
+            (
+                "$HOME/notes.txt",
+                expected(&home_notes, LocalFileKind::SafeFile),
+            ),
+            (
+                "$HOME/notes.txt:42",
+                expected(&home_notes, LocalFileKind::SafeFile),
+            ),
+            (
+                "$HOME/notes.txt.   ",
+                expected(&home_notes, LocalFileKind::SafeFile),
+            ),
+            ("$PWD", expected(&cwd, LocalFileKind::Directory)),
+            ("$PWD/", expected(&cwd, LocalFileKind::Directory)),
+            (
+                "$PWD/notes.txt",
+                expected(&cwd_notes, LocalFileKind::SafeFile),
+            ),
+            (
+                "$PWD/notes.txt:42",
+                expected(&cwd_notes, LocalFileKind::SafeFile),
+            ),
+        ] {
+            assert_eq!(
+                classify_plain(raw, Some(&cwd), Some(&home)),
+                target,
+                "failed for {raw}"
+            );
+        }
+
+        // Literal `cwd/~/notes.txt` must not be used when `home_dir` is unavailable,
+        // and `~user/notes.txt` must not expand to `home_dir`.
+        fs::create_dir_all(cwd.join("~")).unwrap();
+        write_file(&cwd.join("~/notes.txt"), b"literal tilde\n", 0o644);
+        assert_eq!(classify_plain("~/notes.txt", Some(&cwd), None), None);
+        assert_eq!(
+            classify_plain("~user/notes.txt", Some(&cwd), Some(&home)),
+            None
+        );
+
+        // Missing, empty, or relative home/cwd must not fall back to host env.
+        for bad_home in [None, Some(Path::new("")), Some(Path::new("home"))] {
+            for raw in ["~", "~/notes.txt", "$HOME/notes.txt"] {
+                assert_eq!(
+                    classify_plain(raw, Some(&cwd), bad_home),
+                    None,
+                    "home={bad_home:?} raw={raw}"
+                );
+            }
+        }
+        for raw in ["$PWD", "$PWD/notes.txt", "notes.txt", "./notes.txt"] {
+            assert_eq!(classify_plain(raw, None, Some(&home)), None, "{raw}");
+            assert_eq!(
+                classify_plain(raw, Some(Path::new("work")), Some(&home)),
+                None,
+                "relative cwd should refuse {raw}"
+            );
+        }
+
+        // Guard against Path::join replacing the base when rest starts with '/'.
+        let abs_tail = fs::canonicalize(&spaced_notes).unwrap();
+        let abs_tail = abs_tail.strip_prefix("/").unwrap().to_string_lossy();
+        for prefix in ["~", "$HOME", "$PWD"] {
+            for slashes in ["//", "///"] {
+                let escaped = format!("{prefix}{slashes}{abs_tail}");
+                assert_eq!(
+                    classify_plain(&escaped, Some(&cwd), Some(&home)),
+                    None,
+                    "should reject root-escaping prefix in {escaped}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classifies_relative_and_spaced_plain_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cwd = root.join("project");
+        fs::create_dir_all(cwd.join(".config")).unwrap();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(cwd.join("my folder")).unwrap();
+
+        let sibling = root.join("sibling.txt");
+        let dot_config = cwd.join(".config/app.toml");
+        let src_main = cwd.join("src/main.rs");
+        let readme = cwd.join("README.md");
+        let spaced = cwd.join("my folder/notes.txt");
+        let notes = cwd.join("notes.txt");
+
+        write_file(&sibling, b"sibling\n", 0o644);
+        write_file(&dot_config, b"key = true\n", 0o644);
+        write_file(&src_main, b"fn main() {}\n", 0o644);
+        write_file(&readme, b"# Readme\n", 0o644);
+        write_file(&spaced, b"hello\n", 0o644);
+        write_file(&notes, b"notes\n", 0o644);
+
+        for (raw, expected_path, expected_kind) in [
+            ("./notes.txt", notes.as_path(), LocalFileKind::SafeFile),
+            ("../sibling.txt", sibling.as_path(), LocalFileKind::SafeFile),
+            (
+                ".config/app.toml",
+                dot_config.as_path(),
+                LocalFileKind::SafeFile,
+            ),
+            ("src/main.rs", src_main.as_path(), LocalFileKind::SafeFile),
+            ("README.md", readme.as_path(), LocalFileKind::SafeFile),
+            (
+                "./my folder/notes.txt",
+                spaced.as_path(),
+                LocalFileKind::SafeFile,
+            ),
+            (".", cwd.as_path(), LocalFileKind::Directory),
+            ("..", root, LocalFileKind::Directory),
+        ] {
+            assert_eq!(
+                classify_plain(raw, Some(&cwd), None),
+                Some(LocalFileTarget {
+                    path: fs::canonicalize(expected_path).unwrap(),
+                    kind: expected_kind,
+                }),
+                "failed for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_line_and_col_suffixes_with_literal_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(cwd.join("my folder")).unwrap();
+
+        let src_main = cwd.join("src/main.rs");
+        let readme = cwd.join("README.md");
+        let spaced = cwd.join("my folder/notes.txt");
+        let report_plain = cwd.join("report");
+        let report_literal = cwd.join("report:42");
+        let report_ten = cwd.join("report:10");
+        let other_ten = cwd.join("other:10");
+
+        write_file(&src_main, b"fn main() {}\n", 0o644);
+        write_file(&readme, b"# Readme\n", 0o644);
+        write_file(&spaced, b"hello\n", 0o644);
+        write_file(&report_plain, b"plain\n", 0o644);
+        write_file(&report_literal, b"literal\n", 0o644);
+        write_file(&report_ten, b"ten\n", 0o644);
+        write_file(&other_ten, b"other ten\n", 0o644);
+
+        let spaced_with_pos = format!("{}:5:3", spaced.to_string_lossy());
+        for (raw, expected) in [
+            ("src/main.rs:42", src_main.as_path()),
+            ("src/main.rs:42:10", src_main.as_path()),
+            ("src/main.rs:42:0", src_main.as_path()),
+            ("README.md:10", readme.as_path()),
+            ("README.md:42:10", readme.as_path()),
+            ("README.md:42:10.   ", readme.as_path()),
+            (spaced_with_pos.as_str(), spaced.as_path()),
+            ("report:42", report_literal.as_path()),
+            ("report:10:20", report_plain.as_path()),
+            ("other:10:20", other_ten.as_path()),
+        ] {
+            assert_eq!(
+                classify_plain(raw, Some(cwd), None),
+                Some(LocalFileTarget {
+                    path: fs::canonicalize(expected).unwrap(),
+                    kind: LocalFileKind::SafeFile,
+                }),
+                "failed for {raw}"
+            );
+        }
+
+        // Bare `report:0` is blocked as a non-line-col suffix before disk probing;
+        // `./report:0` is not stripped and opens only if the literal file exists.
+        assert_eq!(classify_plain("report:0", Some(cwd), None), None);
+        assert_eq!(classify_plain("./report:0", Some(cwd), None), None);
+        assert_eq!(classify_plain(":42", Some(cwd), None), None);
+        let report_zero = cwd.join("report:0");
+        write_file(&report_zero, b"zero\n", 0o644);
+        assert_eq!(
+            classify_plain("./report:0", Some(cwd), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&report_zero).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+    }
+
+    #[test]
+    fn handles_trailing_eol_spaces_and_punctuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let sub = cwd.join("sub");
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        let notes = cwd.join("notes.txt");
+        let src_main = cwd.join("src/main.rs");
+        let spacey = cwd.join("spacey ");
+        let dotty = cwd.join("dotty.");
+        write_file(&notes, b"notes\n", 0o644);
+        write_file(&src_main, b"fn main() {}\n", 0o644);
+        write_file(&spacey, b"spacey\n", 0o644);
+        write_file(&dotty, b"dotty\n", 0o644);
+
+        for (raw, expected, kind) in [
+            ("./notes.txt   ", notes.as_path(), LocalFileKind::SafeFile),
+            ("./notes.txt.   ", notes.as_path(), LocalFileKind::SafeFile),
+            (
+                "src/main.rs:42.   ",
+                src_main.as_path(),
+                LocalFileKind::SafeFile,
+            ),
+            (
+                "src/main.rs,   ",
+                src_main.as_path(),
+                LocalFileKind::SafeFile,
+            ),
+            ("spacey ", spacey.as_path(), LocalFileKind::SafeFile),
+            ("dotty.   ", dotty.as_path(), LocalFileKind::SafeFile),
+            (".   ", cwd, LocalFileKind::Directory),
+            ("..   ", cwd.parent().unwrap(), LocalFileKind::Directory),
+            ("./.   ", cwd, LocalFileKind::Directory),
+            ("sub/..   ", cwd, LocalFileKind::Directory),
+        ] {
+            assert_eq!(
+                classify_plain(raw, Some(cwd), None),
+                Some(LocalFileTarget {
+                    path: fs::canonicalize(expected).unwrap(),
+                    kind,
+                }),
+                "failed for {raw:?}"
+            );
+        }
+
+        // Literal trailing punctuation without EOL spaces should not be stripped.
+        assert_eq!(classify_plain("./notes.txt.", Some(cwd), None), None);
+        assert_eq!(classify_plain("src/main.rs,", Some(cwd), None), None);
+    }
+
+    #[test]
+    fn falls_back_to_nearest_ancestor_git_root_for_bare_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sub = repo.join("crates/app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let repo_main = repo.join("src/main.rs");
+        let repo_notes = repo.join("notes.txt");
+        write_file(&repo_main, b"fn main() {}\n", 0o644);
+        write_file(&repo_notes, b"root notes\n", 0o644);
+
+        for raw in ["src/main.rs", "src/main.rs:42"] {
+            assert_eq!(
+                classify_plain(raw, Some(&sub), None),
+                Some(LocalFileTarget {
+                    path: fs::canonicalize(&repo_main).unwrap(),
+                    kind: LocalFileKind::SafeFile,
+                }),
+                "failed for {raw}"
+            );
+        }
+        // Explicit dot-relative paths stay anchored to cwd.
+        assert_eq!(classify_plain("./notes.txt", Some(&sub), None), None);
+        assert_eq!(classify_plain("../notes.txt", Some(&sub), None), None);
+
+        // Worktree/submodule `.git` file is also recognized as a repo root.
+        let worktree = dir.path().join("worktree");
+        let wt_sub = worktree.join("pkg/sub");
+        fs::create_dir_all(worktree.join("src")).unwrap();
+        fs::create_dir_all(&wt_sub).unwrap();
+        write_file(&worktree.join(".git"), b"gitdir: /elsewhere\n", 0o644);
+        let wt_lib = worktree.join("src/lib.rs");
+        write_file(&wt_lib, b"pub fn ok() {}\n", 0o644);
+        assert_eq!(
+            classify_plain("src/lib.rs:3", Some(&wt_sub), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&wt_lib).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+
+        // Nested repos stop at the inner `.git`.
+        let inner = repo.join("inner");
+        let inner_sub = inner.join("sub");
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        fs::create_dir_all(inner.join("src")).unwrap();
+        fs::create_dir_all(&inner_sub).unwrap();
+        let inner_lib = inner.join("src/lib.rs");
+        write_file(&inner_lib, b"pub fn inner() {}\n", 0o644);
+        assert_eq!(
+            classify_plain("src/lib.rs", Some(&inner_sub), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&inner_lib).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+        assert_eq!(classify_plain("notes.txt", Some(&inner_sub), None), None);
+        assert_eq!(classify_plain("notes.txt", Some(&inner), None), None);
+
+        // A dangling `.git` symlink still stops ancestor lookup (symlink_metadata).
+        let dangling_repo = repo.join("dangling");
+        let dangling_sub = dangling_repo.join("sub");
+        fs::create_dir_all(&dangling_sub).unwrap();
+        symlink(
+            dir.path().join("missing-gitdir"),
+            dangling_repo.join(".git"),
+        )
+        .unwrap();
+        assert_eq!(classify_plain("notes.txt", Some(&dangling_sub), None), None);
+    }
+
+    #[test]
+    fn handles_git_diff_prefixes_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sub = repo.join("sub");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(sub.join("a")).unwrap();
+
+        let repo_main = repo.join("src/main.rs");
+        let sub_notes = sub.join("notes.txt");
+        let real_a_notes = sub.join("a/notes.txt");
+        write_file(&repo_main, b"fn main() {}\n", 0o644);
+        write_file(&sub_notes, b"sub\n", 0o644);
+        write_file(&real_a_notes, b"real a\n", 0o644);
+
+        for raw in ["a/src/main.rs", "b/src/main.rs", "a/src/main.rs:12:4"] {
+            assert_eq!(
+                classify_plain(raw, Some(&sub), None),
+                Some(LocalFileTarget {
+                    path: fs::canonicalize(&repo_main).unwrap(),
+                    kind: LocalFileKind::SafeFile,
+                }),
+                "failed for {raw}"
+            );
+        }
+        assert_eq!(
+            classify_plain("a/notes.txt", Some(&sub), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&real_a_notes).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+        assert_eq!(
+            classify_plain("b/notes.txt", Some(&sub), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&sub_notes).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+
+        // When directory `a/` genuinely exists under cwd it opens normally;
+        // when it does not exist, `a/` and `b/` must not strip to cwd itself.
+        assert_eq!(
+            classify_plain("a/", Some(&sub), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(sub.join("a")).unwrap(),
+                kind: LocalFileKind::Directory,
+            })
+        );
+        let abs_tail = fs::canonicalize(&repo_main).unwrap();
+        let abs_tail = abs_tail.strip_prefix("/").unwrap().to_string_lossy();
+        let repo_notes = repo.join("notes.txt");
+        let repo_only = repo.join("repo_only.txt");
+        let outside_notes = dir.path().join("outside.txt");
+        write_file(&repo_notes, b"repo notes\n", 0o644);
+        write_file(&repo_only, b"repo only\n", 0o644);
+        write_file(&outside_notes, b"outside\n", 0o644);
+        for rejected in [
+            "a/".to_string(),
+            "b/".to_string(),
+            "a/.".to_string(),
+            "a/..".to_string(),
+            "b/.".to_string(),
+            "b/..".to_string(),
+            "a/.,   ".to_string(),
+            "a/./notes.txt".to_string(),
+            "a/../outside.txt".to_string(),
+            format!("a//{abs_tail}"),
+            format!("b//{abs_tail}"),
+        ] {
+            assert_eq!(
+                classify_plain(&rejected, Some(&repo), None),
+                None,
+                "should reject {rejected:?} from repo"
+            );
+        }
+        assert_eq!(
+            classify_plain("a/./notes.txt", Some(&sub), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&real_a_notes).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+        for rejected in [
+            "a/./repo_only.txt".to_string(),
+            "a/../outside.txt".to_string(),
+            "b/./notes.txt".to_string(),
+            format!("a//{abs_tail}"),
+            format!("b//{abs_tail}"),
+        ] {
+            assert_eq!(
+                classify_plain(&rejected, Some(&sub), None),
+                None,
+                "should reject {rejected:?} from sub"
+            );
+        }
+
+        // Outside a git repo, `b/` still strips to a real sibling file under cwd.
+        let plain_dir = dir.path().join("nogit");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain_notes = plain_dir.join("notes.txt");
+        write_file(&plain_notes, b"plain\n", 0o644);
+        assert_eq!(
+            classify_plain("b/notes.txt", Some(&plain_dir), None),
+            Some(LocalFileTarget {
+                path: fs::canonicalize(&plain_notes).unwrap(),
+                kind: LocalFileKind::SafeFile,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_ssh_rejected_file_urls_schemes_and_host_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+
+        let notes = cwd.join("notes.txt");
+        let home_notes = home.join("notes.txt");
+        let dot_localhost = cwd.join("foo.localhost:10");
+        write_file(&notes, b"hello\n", 0o644);
+        write_file(&home_notes, b"home\n", 0o644);
+        write_file(&dot_localhost, b"local file\n", 0o644);
+
+        // Create literal single-segment files matching blocked schemes/host:port.
+        for decoy in [
+            "mailto:user@example.com",
+            "javascript:alert(1)",
+            "http:8080",
+            "tel:12345",
+            "custom:open",
+            "localhost",
+            "localhost:8000",
+            "localhost.",
+            "localhost.:8000",
+            "ftp",
+            "ftp:21",
+            "sftp:22",
+            "file:notes.txt",
+        ] {
+            write_file(&cwd.join(decoy), b"decoy\n", 0o644);
+        }
+
+        let abs_notes = notes.to_string_lossy();
+        for ssh_target in [
+            abs_notes.as_ref(),
+            "notes.txt",
+            "./notes.txt",
+            "~/notes.txt",
+            "$HOME/notes.txt",
+            "$PWD/notes.txt",
+        ] {
+            assert_eq!(
+                classify_local_link_with_context(
+                    ssh_target,
+                    Some(&cwd),
+                    true,
+                    "workstation",
+                    Some(&home),
+                ),
+                None,
+                "SSH should refuse {ssh_target}"
+            );
+        }
+
+        // Rejected file:// URLs must never fall through to plain paths.
+        let double_slash_notes = format!("/{abs_notes}");
+        for rejected in [
+            "file://other-host/tmp/notes.txt",
+            "file:///tmp/a%2Fb",
+            "https://example.com",
+            "slack://open",
+            "file:/etc/passwd",
+            "mailto:user@example.com",
+            "javascript:alert(1)",
+            "http:8080",
+            "HTTP:8080",
+            "tel:12345",
+            "TEL:12345",
+            "ftp:21",
+            "sftp:22",
+            "custom:open",
+            "localhost:8000",
+            "LOCALHOST:8000",
+            "localhost:8000:10",
+            "localhost:8000?q=1",
+            "localhost:8000#frag",
+            "localhost:8000.   ",
+            "localhost.:8000",
+            "api.localhost:8000/path",
+            "foo.localhost:8000",
+            "foo.localhost:8000:10",
+            "foo.localhost.:8000",
+            "file:notes.txt",
+            "FILE:notes.txt",
+            "//etc/passwd",
+            double_slash_notes.as_str(),
+            "./notes.txt\n",
+            "./notes.txt\0",
+            "   ",
+            "  mailto:user@example.com",
+            "  localhost:8000",
+            "",
+        ] {
+            assert_eq!(
+                classify_plain(rejected, Some(&cwd), Some(&home)),
+                None,
+                "should reject {rejected:?}"
+            );
+        }
+
+        // Local file paths containing `.localhost` must still open.
+        for valid in ["./foo.localhost:10", &dot_localhost.to_string_lossy()] {
+            assert_eq!(
+                classify_plain(valid, Some(&cwd), Some(&home)),
+                Some(LocalFileTarget {
+                    path: fs::canonicalize(&dot_localhost).unwrap(),
+                    kind: LocalFileKind::SafeFile,
+                }),
+                "should accept {valid}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsafe_plain_paths_and_fifos_preserve_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let script = cwd.join("evil.sh");
+        let desktop = cwd.join("app.desktop");
+        let safe = cwd.join("notes.txt");
+        let desktop_link = cwd.join("evil.desktop");
+        let exec_notes = cwd.join("exec.txt");
+        let fifo = cwd.join("pipe");
+
+        write_file(&script, b"echo hi\n", 0o644);
+        write_file(&desktop, b"[Desktop Entry]\nExec=id\n", 0o644);
+        write_file(&safe, b"hello\n", 0o644);
+        symlink(&safe, &desktop_link).unwrap();
+        write_file(&exec_notes, b"hello\n", 0o755);
+
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+
+        for (raw, expected_kind) in [
+            ("./evil.sh:5", LocalFileKind::UnsafeFile),
+            ("app.desktop:2", LocalFileKind::UnsafeFile),
+            ("./evil.desktop:10", LocalFileKind::UnsafeFile),
+            ("exec.txt:3", LocalFileKind::UnsafeFile),
+            ("./pipe", LocalFileKind::Special),
+        ] {
+            assert_eq!(
+                classify_plain(raw, Some(cwd), None).unwrap().kind,
+                expected_kind,
+                "unexpected kind for {raw}"
+            );
+        }
     }
 }
