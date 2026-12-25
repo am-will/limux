@@ -170,11 +170,15 @@ pub(super) fn show_terminal_context_menu(
     }
 }
 
-pub(super) fn local_file_context_menu_items(kind: LocalFileKind) -> &'static [&'static str] {
+pub(super) fn local_file_context_menu_items(kind: LocalFileMenuKind) -> &'static [&'static str] {
     match kind {
-        LocalFileKind::Directory => &["Open Folder"],
-        LocalFileKind::SafeFile => &["Open", "Show in Folder"],
-        LocalFileKind::UnsafeFile | LocalFileKind::Special => &["Show in Folder"],
+        LocalFileMenuKind::Directory => &["Open Folder"],
+        LocalFileMenuKind::OpenDefaultOnly => &["Open", "Show in Folder"],
+        LocalFileMenuKind::OpenInEditorOrDefault => {
+            &["Open in Editor", "Open with Default App", "Show in Folder"]
+        }
+        LocalFileMenuKind::OpenInEditorOnly => &["Open in Editor", "Show in Folder"],
+        LocalFileMenuKind::ShowInFolderOnly => &["Show in Folder"],
     }
 }
 
@@ -338,9 +342,14 @@ pub(super) fn build_terminal_context_menu(
                             }
                         }
                     }
-                    "Open" | "Open Folder" => {
+                    "Open" | "Open Folder" | "Open in Editor" => {
                         if let Some(url) = url.as_deref() {
                             (cb.borrow().on_open_url)(url, LinkOpenRequest::Configured);
+                        }
+                    }
+                    "Open with Default App" => {
+                        if let Some(url) = url.as_deref() {
+                            (cb.borrow().on_open_url)(url, LinkOpenRequest::DefaultApp);
                         }
                     }
                     "Show in Folder" => {
@@ -459,24 +468,28 @@ pub(super) fn build_terminal_context_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::{local_file_context_menu_items, LocalFileKind};
+    use super::{local_file_context_menu_items, LocalFileMenuKind};
 
     #[test]
     fn local_file_context_menu_items_match_target_kind() {
         assert_eq!(
-            local_file_context_menu_items(LocalFileKind::Directory),
+            local_file_context_menu_items(LocalFileMenuKind::Directory),
             &["Open Folder"]
         );
         assert_eq!(
-            local_file_context_menu_items(LocalFileKind::SafeFile),
+            local_file_context_menu_items(LocalFileMenuKind::OpenDefaultOnly),
             &["Open", "Show in Folder"]
         );
         assert_eq!(
-            local_file_context_menu_items(LocalFileKind::UnsafeFile),
-            &["Show in Folder"]
+            local_file_context_menu_items(LocalFileMenuKind::OpenInEditorOrDefault),
+            &["Open in Editor", "Open with Default App", "Show in Folder"]
         );
         assert_eq!(
-            local_file_context_menu_items(LocalFileKind::Special),
+            local_file_context_menu_items(LocalFileMenuKind::OpenInEditorOnly),
+            &["Open in Editor", "Show in Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileMenuKind::ShowInFolderOnly),
             &["Show in Folder"]
         );
     }

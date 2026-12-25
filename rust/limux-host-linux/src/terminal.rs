@@ -18,7 +18,7 @@ use limux_ghostty_sys::*;
 
 use crate::app_config::LinkOpenDestination;
 use crate::link_uri;
-use crate::local_file_link::LocalFileKind;
+use crate::local_file_link::LocalFileMenuKind;
 use crate::shortcut_config::NormalizedShortcut;
 
 mod clipboard;
@@ -36,6 +36,7 @@ use clipboard::{
 };
 pub(crate) use context_menu::broadcast_binding_action;
 use context_menu::*;
+pub(crate) use flatpak::enabled as in_flatpak;
 pub(crate) use image_paste::ImagePasteDestination;
 pub(crate) use input_keys::CLIPBOARD_TOAST_CSS;
 use input_keys::*;
@@ -73,7 +74,7 @@ type PwdChangedCallback = dyn Fn(&str);
 type DesktopNotificationCallback = dyn Fn(&str, &str, bool);
 type BellCallback = dyn Fn(bool);
 type OpenUrlCallback = dyn Fn(&str, LinkOpenRequest);
-type ClassifyLocalFileLinkCallback = dyn Fn(&str) -> Option<LocalFileKind>;
+type ClassifyLocalFileLinkCallback = dyn Fn(&str) -> Option<LocalFileMenuKind>;
 type VoidCallback = dyn Fn();
 type WidgetCallback = dyn Fn(&gtk::Widget);
 type IdentityCallback = dyn Fn() -> TerminalIdentity;
@@ -81,6 +82,7 @@ type IdentityCallback = dyn Fn() -> TerminalIdentity;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkOpenRequest {
     Configured,
+    DefaultApp,
     Destination(LinkOpenDestination),
     ShowInFolder,
 }

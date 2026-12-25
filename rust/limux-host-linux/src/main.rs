@@ -2,6 +2,7 @@ mod app_config;
 mod browser_link;
 mod browser_sandbox;
 mod control_bridge;
+mod file_editor;
 mod ghostty_config;
 mod gui_hooks;
 mod ime;

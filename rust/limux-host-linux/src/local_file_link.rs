@@ -4,11 +4,14 @@ use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::str;
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use gtk4 as gtk;
 
+use crate::app_config::FileOpenConfig;
+use crate::file_editor::{self, EditorLaunchKind};
 use crate::pane;
 
 const HEADER_READ_LIMIT: usize = 4096;
@@ -66,6 +69,12 @@ const BLOCKED_EXTENSIONS: &[&str] = &[
     "elf",
     "com",
     "command",
+];
+
+const BINARY_EXTENSIONS: &[&str] = &[
+    "7z", "a", "appimage", "bin", "bz2", "class", "com", "deb", "dll", "dmg", "elf", "exe", "gz",
+    "img", "iso", "jar", "o", "out", "pyc", "rar", "rpm", "run", "snap", "so", "tar", "war",
+    "wasm", "xz", "zip", "zst",
 ];
 
 // Canonical shared-mime-info names matched via `gio::content_type_equals` so
@@ -209,23 +218,80 @@ const BLOCKED_URI_SCHEMES: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileLocation {
+    pub line: u32,
+    pub column: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalFileKind {
     Directory,
-    SafeFile,
+    SafeText,
+    SafeMedia,
+    UnsafeText,
     UnsafeFile,
     Special,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalFileMenuKind {
+    Directory,
+    OpenDefaultOnly,
+    OpenInEditorOrDefault,
+    OpenInEditorOnly,
+    ShowInFolderOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalFileAction {
+    Configured,
+    DefaultApp,
+    ShowInFolder,
+}
+
+pub fn menu_kind(target: &LocalFileTarget, files_config: &FileOpenConfig) -> LocalFileMenuKind {
+    let resolved_editor = matches!(
+        target.kind,
+        LocalFileKind::SafeText | LocalFileKind::UnsafeText
+    )
+    .then(|| file_editor::resolve_editor_command(files_config))
+    .flatten();
+    menu_kind_with_editor(target, files_config, resolved_editor)
+}
+
+fn menu_kind_with_editor(
+    target: &LocalFileTarget,
+    files_config: &FileOpenConfig,
+    resolved_editor: Option<String>,
+) -> LocalFileMenuKind {
+    let can_open_in_editor = matches!(
+        plan_local_file_dispatch(
+            target,
+            LocalFileAction::Configured,
+            None,
+            files_config,
+            resolved_editor,
+        ),
+        LocalFileDispatch::TerminalSplit { .. } | LocalFileDispatch::ExternalEditor { .. }
+    );
+    match (target.kind, can_open_in_editor) {
+        (LocalFileKind::Directory, _) => LocalFileMenuKind::Directory,
+        (LocalFileKind::SafeText, true) => LocalFileMenuKind::OpenInEditorOrDefault,
+        (LocalFileKind::SafeText, false) | (LocalFileKind::SafeMedia, _) => {
+            LocalFileMenuKind::OpenDefaultOnly
+        }
+        (LocalFileKind::UnsafeText, true) => LocalFileMenuKind::OpenInEditorOnly,
+        (LocalFileKind::UnsafeText, false)
+        | (LocalFileKind::UnsafeFile, _)
+        | (LocalFileKind::Special, _) => LocalFileMenuKind::ShowInFolderOnly,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalFileTarget {
     path: PathBuf,
     kind: LocalFileKind,
-}
-
-impl LocalFileTarget {
-    pub fn kind(&self) -> LocalFileKind {
-        self.kind
-    }
+    location: Option<FileLocation>,
 }
 
 fn is_file_url(url: &str) -> bool {
@@ -341,8 +407,13 @@ fn resolve_plain_local_path(
         if looks_like_uri_or_host_port(spelling) {
             continue;
         }
-        for candidate in strip_line_col_candidates(spelling) {
-            if let Some(target) = resolve_candidate_path(candidate, cwd, home_dir, &mut git_root) {
+        for (candidate, location) in strip_line_col_candidates(spelling) {
+            if let Some(mut target) =
+                resolve_candidate_path(candidate, cwd, home_dir, &mut git_root)
+            {
+                if target.kind != LocalFileKind::Directory {
+                    target.location = location;
+                }
                 return Some(target);
             }
         }
@@ -417,33 +488,41 @@ fn plain_path_spellings(raw: &str) -> impl Iterator<Item = &str> {
     .flatten()
 }
 
-fn is_u32_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u32>().is_ok()
+fn parse_u32_digits(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
-fn is_positive_u32(s: &str) -> bool {
-    is_u32_digits(s) && s.bytes().any(|b| b != b'0')
+fn parse_positive_u32(s: &str) -> Option<u32> {
+    parse_u32_digits(s).filter(|&n| n > 0)
 }
 
 fn is_line_col_suffix(rest: &str) -> bool {
-    is_positive_u32(rest)
-        || rest
-            .split_once(':')
-            .is_some_and(|(line, col)| is_positive_u32(line) && is_u32_digits(col))
+    parse_positive_u32(rest).is_some()
+        || rest.split_once(':').is_some_and(|(line, col)| {
+            parse_positive_u32(line).is_some() && parse_u32_digits(col).is_some()
+        })
 }
 
-fn strip_line_col_candidates(spelling: &str) -> impl Iterator<Item = &str> {
-    let line_col_base = spelling.rsplit_once(':').and_then(|(head, col)| {
-        if !is_u32_digits(col) {
-            return None;
-        }
-        let (base, line) = head.rsplit_once(':')?;
-        (!base.is_empty() && is_positive_u32(line)).then_some(base)
+fn strip_line_col_candidates(spelling: &str) -> impl Iterator<Item = (&str, Option<FileLocation>)> {
+    let line_col = spelling.rsplit_once(':').and_then(|(head, col_str)| {
+        let col = parse_u32_digits(col_str)?;
+        let (base, line_str) = head.rsplit_once(':')?;
+        let line = parse_positive_u32(line_str)?;
+        (!base.is_empty()).then_some((
+            base,
+            Some(FileLocation {
+                line,
+                column: (col > 0).then_some(col),
+            }),
+        ))
     });
-    let line_base = spelling
-        .rsplit_once(':')
-        .and_then(|(base, line)| (!base.is_empty() && is_positive_u32(line)).then_some(base));
-    [Some(spelling), line_col_base, line_base]
+    let line_only = spelling.rsplit_once(':').and_then(|(base, line_str)| {
+        let line = parse_positive_u32(line_str)?;
+        (!base.is_empty()).then_some((base, Some(FileLocation { line, column: None })))
+    });
+    [Some((spelling, None)), line_col, line_only]
         .into_iter()
         .flatten()
 }
@@ -532,26 +611,22 @@ fn classify_local_path(original_path: &Path) -> Option<LocalFileTarget> {
         return Some(LocalFileTarget {
             path: canonical,
             kind: LocalFileKind::Directory,
+            location: None,
         });
     }
     if !meta.is_file() {
         return Some(LocalFileTarget {
             path: canonical,
             kind: LocalFileKind::Special,
+            location: None,
         });
     }
 
-    if (meta.permissions().mode() & EXECUTABLE_MODE_BITS) != 0
-        || has_blocked_extension(original_path)
-        || has_blocked_extension(&canonical)
+    let mut os_launch_blocked = (meta.permissions().mode() & EXECUTABLE_MODE_BITS) != 0
+        || has_extension_in(original_path, BLOCKED_EXTENSIONS)
+        || has_extension_in(&canonical, BLOCKED_EXTENSIONS)
         || filename_looks_unsafe(&canonical)
-        || (original_path != canonical && filename_looks_unsafe(original_path))
-    {
-        return Some(LocalFileTarget {
-            path: canonical,
-            kind: LocalFileKind::UnsafeFile,
-        });
-    }
+        || (original_path != canonical && filename_looks_unsafe(original_path));
 
     let Ok(file) = OpenOptions::new()
         .read(true)
@@ -561,6 +636,7 @@ fn classify_local_path(original_path: &Path) -> Option<LocalFileTarget> {
         return Some(LocalFileTarget {
             path: canonical,
             kind: LocalFileKind::UnsafeFile,
+            location: None,
         });
     };
 
@@ -569,14 +645,10 @@ fn classify_local_path(original_path: &Path) -> Option<LocalFileTarget> {
         return Some(LocalFileTarget {
             path: canonical,
             kind: LocalFileKind::Special,
+            location: None,
         });
     }
-    if (fd_meta.permissions().mode() & EXECUTABLE_MODE_BITS) != 0 {
-        return Some(LocalFileTarget {
-            path: canonical,
-            kind: LocalFileKind::UnsafeFile,
-        });
-    }
+    os_launch_blocked |= (fd_meta.permissions().mode() & EXECUTABLE_MODE_BITS) != 0;
 
     let mut header = Vec::new();
     if file
@@ -587,17 +659,26 @@ fn classify_local_path(original_path: &Path) -> Option<LocalFileTarget> {
         return Some(LocalFileTarget {
             path: canonical,
             kind: LocalFileKind::UnsafeFile,
+            location: None,
         });
     }
 
-    let kind = if is_safe_regular_file(&canonical, &header) {
-        LocalFileKind::SafeFile
+    let kind = if !os_launch_blocked {
+        classify_safe_regular_file(&canonical, &header)
     } else {
-        LocalFileKind::UnsafeFile
-    };
+        None
+    }
+    .unwrap_or_else(|| {
+        if is_editable_text(original_path, &canonical, &header) {
+            LocalFileKind::UnsafeText
+        } else {
+            LocalFileKind::UnsafeFile
+        }
+    });
     Some(LocalFileTarget {
         path: canonical,
         kind,
+        location: None,
     })
 }
 
@@ -608,9 +689,9 @@ fn filename_looks_unsafe(path: &Path) -> bool {
         && !matches_any_mime(&mime, SAFE_MEDIA_AND_PDF_MIMES)
 }
 
-fn is_safe_regular_file(canonical_path: &Path, header: &[u8]) -> bool {
+fn classify_safe_regular_file(canonical_path: &Path, header: &[u8]) -> Option<LocalFileKind> {
     if has_shebang(header) || looks_like_desktop_entry(header) {
-        return false;
+        return None;
     }
 
     let (combined, _) = gio::content_type_guess(Some(canonical_path), Some(header));
@@ -619,10 +700,10 @@ fn is_safe_regular_file(canonical_path: &Path, header: &[u8]) -> bool {
 
     if matches_any_mime(&combined, SAFE_TEXT_MIMES) {
         if header.contains(&0) {
-            return false;
+            return None;
         }
         let Some(sniffed) = content_only.as_deref() else {
-            return true;
+            return Some(LocalFileKind::SafeText);
         };
         // Newer shared-mime-info chains application/json -> json5 -> javascript
         // -> application/x-executable, so exempt exact JSON types.
@@ -638,20 +719,66 @@ fn is_safe_regular_file(canonical_path: &Path, header: &[u8]) -> bool {
                 && strip_utf8_bom(header)
                     .trim_ascii_start()
                     .starts_with(b"<!--"));
-        return gio::content_type_is_a(sniffed, "text/plain")
+        return (gio::content_type_is_a(sniffed, "text/plain")
             && !is_exec
             && !is_dangerous
-            && !is_blocked_html;
+            && !is_blocked_html)
+            .then_some(LocalFileKind::SafeText);
     }
 
     if matches_any_mime(&combined, SAFE_MEDIA_AND_PDF_MIMES) {
-        return content_only.as_deref().is_none_or(|sniffed| {
-            matches_any_mime(sniffed, SAFE_MEDIA_AND_PDF_MIMES)
-                || is_safe_container_parent(sniffed, &combined)
-        });
+        return content_only
+            .as_deref()
+            .is_none_or(|sniffed| {
+                matches_any_mime(sniffed, SAFE_MEDIA_AND_PDF_MIMES)
+                    || is_safe_container_parent(sniffed, &combined)
+            })
+            .then_some(LocalFileKind::SafeMedia);
     }
 
-    false
+    None
+}
+
+fn is_text_header(header: &[u8]) -> bool {
+    if header.is_empty() {
+        return true;
+    }
+    if header
+        .iter()
+        .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C)) || b == 0x7F)
+    {
+        return false;
+    }
+    match str::from_utf8(header) {
+        Ok(_) => true,
+        Err(err) => header.len() == HEADER_READ_LIMIT && err.error_len().is_none(),
+    }
+}
+
+fn is_editable_mime(mime: &str) -> bool {
+    gio::content_type_equals(mime, "application/octet-stream")
+        || gio::content_type_is_a(mime, "text/plain")
+        || matches_any_mime(mime, SAFE_TEXT_MIMES)
+}
+
+fn is_editable_text(original_path: &Path, canonical: &Path, header: &[u8]) -> bool {
+    if !is_text_header(header)
+        || has_extension_in(original_path, BINARY_EXTENSIONS)
+        || has_extension_in(canonical, BINARY_EXTENSIONS)
+    {
+        return false;
+    }
+    let (combined, _) = gio::content_type_guess(Some(canonical), Some(header));
+    if !is_editable_mime(&combined) {
+        return false;
+    }
+    if original_path != canonical {
+        let (orig_mime, _) = gio::content_type_guess(Some(original_path), None);
+        if !is_editable_mime(&orig_mime) {
+            return false;
+        }
+    }
+    true
 }
 
 fn matches_any_mime(mime: &str, allowed: &[&str]) -> bool {
@@ -666,7 +793,7 @@ fn is_safe_container_parent(sniffed: &str, combined: &str) -> bool {
         && gio::content_type_is_a(combined, sniffed)
 }
 
-fn has_blocked_extension(path: &Path) -> bool {
+fn has_extension_in(path: &Path, extensions: &[&str]) -> bool {
     // Operate on raw Unix bytes so non-UTF-8 filenames cannot bypass checks,
     // and use rposition so dot-only names like `.directory` or `.bash` match.
     let Some(name) = path.file_name().map(OsStrExt::as_bytes) else {
@@ -676,9 +803,9 @@ fn has_blocked_extension(path: &Path) -> bool {
         return false;
     };
     let ext = &name[dot + 1..];
-    BLOCKED_EXTENSIONS
+    extensions
         .iter()
-        .any(|blocked| ext.eq_ignore_ascii_case(blocked.as_bytes()))
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate.as_bytes()))
 }
 
 fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
@@ -697,34 +824,152 @@ fn looks_like_desktop_entry(header: &[u8]) -> bool {
         .any(|line| line.trim_ascii() == b"[Desktop Entry]")
 }
 
-pub fn open_local_file(parent_widget: &gtk::Widget, target: &LocalFileTarget) {
-    dispatch_local_file(parent_widget, target, false);
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalFileDispatch {
+    LaunchPath(PathBuf),
+    RevealInFolder(PathBuf),
+    TerminalSplit {
+        cwd: Option<String>,
+        command: String,
+    },
+    ExternalEditor {
+        command: String,
+        path: PathBuf,
+        location: Option<FileLocation>,
+        unsafe_text: bool,
+    },
+    Noop,
 }
 
-pub fn show_local_file_in_folder(parent_widget: &gtk::Widget, target: &LocalFileTarget) {
-    dispatch_local_file(parent_widget, target, true);
+fn resolve_split_cwd<'a>(cwd: Option<&'a Path>, path: &'a Path) -> Option<&'a str> {
+    cwd.filter(|dir| dir.is_absolute() && dir.is_dir())
+        .and_then(Path::to_str)
+        .or_else(|| {
+            path.parent()
+                .filter(|dir| dir.is_absolute() && dir.is_dir())
+                .and_then(Path::to_str)
+        })
 }
 
-fn dispatch_local_file(
-    parent_widget: &gtk::Widget,
+fn plan_local_file_dispatch(
     target: &LocalFileTarget,
-    force_show_in_folder: bool,
-) {
-    let parent_window = parent_widget.root().and_downcast::<gtk::Window>();
-    match (target.kind, force_show_in_folder) {
-        (LocalFileKind::Directory, _) | (LocalFileKind::SafeFile, false) => {
-            launch_path(parent_window.as_ref(), &target.path);
-        }
+    action: LocalFileAction,
+    cwd: Option<&Path>,
+    files_config: &FileOpenConfig,
+    resolved_editor: Option<String>,
+) -> LocalFileDispatch {
+    match (target.kind, action) {
+        (LocalFileKind::Directory, _) => LocalFileDispatch::LaunchPath(target.path.clone()),
         // Portal open_containing_folder calls blocking open(O_RDONLY) on the
         // target path, which would deadlock on FIFOs or touch device nodes.
-        (LocalFileKind::Special, _) => {
-            if let Some(parent) = target.path.parent() {
-                launch_path(parent_window.as_ref(), parent);
+        (LocalFileKind::Special, _) => target
+            .path
+            .parent()
+            .map(|parent| LocalFileDispatch::LaunchPath(parent.to_path_buf()))
+            .unwrap_or(LocalFileDispatch::Noop),
+        (LocalFileKind::UnsafeFile, _)
+        | (LocalFileKind::SafeMedia, LocalFileAction::ShowInFolder)
+        | (LocalFileKind::SafeText, LocalFileAction::ShowInFolder)
+        | (
+            LocalFileKind::UnsafeText,
+            LocalFileAction::ShowInFolder | LocalFileAction::DefaultApp,
+        ) => LocalFileDispatch::RevealInFolder(target.path.clone()),
+        (LocalFileKind::SafeMedia, LocalFileAction::Configured | LocalFileAction::DefaultApp)
+        | (LocalFileKind::SafeText, LocalFileAction::DefaultApp) => {
+            LocalFileDispatch::LaunchPath(target.path.clone())
+        }
+        (
+            kind @ (LocalFileKind::SafeText | LocalFileKind::UnsafeText),
+            LocalFileAction::Configured,
+        ) => {
+            let unsafe_text = kind == LocalFileKind::UnsafeText;
+            let fallback = || {
+                if unsafe_text {
+                    LocalFileDispatch::RevealInFolder(target.path.clone())
+                } else {
+                    LocalFileDispatch::LaunchPath(target.path.clone())
+                }
+            };
+            let Some(command) = resolved_editor else {
+                return fallback();
+            };
+            match file_editor::resolve_launch_kind(&command, files_config.launch_mode) {
+                EditorLaunchKind::TerminalSplit => {
+                    if let Some(split_cmd) = file_editor::build_terminal_split_command(
+                        &command,
+                        &target.path,
+                        target.location,
+                    ) {
+                        LocalFileDispatch::TerminalSplit {
+                            cwd: resolve_split_cwd(cwd, &target.path).map(str::to_string),
+                            command: split_cmd,
+                        }
+                    } else {
+                        fallback()
+                    }
+                }
+                EditorLaunchKind::External => LocalFileDispatch::ExternalEditor {
+                    command,
+                    path: target.path.clone(),
+                    location: target.location,
+                    unsafe_text,
+                },
             }
         }
-        (LocalFileKind::SafeFile, true) | (LocalFileKind::UnsafeFile, _) => {
-            reveal_in_folder(parent_window.as_ref(), &target.path);
+    }
+}
+
+pub fn open_local_target(
+    parent_widget: &gtk::Widget,
+    target: &LocalFileTarget,
+    action: LocalFileAction,
+    cwd: Option<&Path>,
+    files_config: &FileOpenConfig,
+    open_terminal_command: impl FnOnce(Option<&str>, &str),
+) {
+    let resolved_editor = matches!(
+        (target.kind, action),
+        (
+            LocalFileKind::SafeText | LocalFileKind::UnsafeText,
+            LocalFileAction::Configured
+        )
+    )
+    .then(|| file_editor::resolve_editor_command(files_config))
+    .flatten();
+
+    match plan_local_file_dispatch(target, action, cwd, files_config, resolved_editor) {
+        LocalFileDispatch::LaunchPath(path) => {
+            let parent_window = parent_widget.root().and_downcast::<gtk::Window>();
+            launch_path(parent_window.as_ref(), &path);
         }
+        LocalFileDispatch::RevealInFolder(path) => {
+            let parent_window = parent_widget.root().and_downcast::<gtk::Window>();
+            reveal_in_folder(parent_window.as_ref(), &path);
+        }
+        LocalFileDispatch::TerminalSplit { cwd, command } => {
+            open_terminal_command(cwd.as_deref(), &command);
+        }
+        LocalFileDispatch::ExternalEditor {
+            command,
+            path,
+            location,
+            unsafe_text,
+        } => {
+            let weak_parent = parent_widget.downgrade();
+            let fallback_path = path.clone();
+            file_editor::spawn_external_editor(&command, &path, location, cwd, move || {
+                let window = weak_parent
+                    .upgrade()
+                    .and_then(|widget| widget.root())
+                    .and_downcast::<gtk::Window>();
+                if unsafe_text {
+                    reveal_in_folder(window.as_ref(), &fallback_path);
+                } else {
+                    launch_path(window.as_ref(), &fallback_path);
+                }
+            });
+        }
+        LocalFileDispatch::Noop => {}
     }
 }
 
@@ -898,14 +1143,32 @@ mod tests {
         );
     }
 
+    fn target(path: PathBuf, kind: LocalFileKind) -> LocalFileTarget {
+        LocalFileTarget {
+            path,
+            kind,
+            location: None,
+        }
+    }
+
+    fn target_at(
+        path: PathBuf,
+        kind: LocalFileKind,
+        line: u32,
+        column: Option<u32>,
+    ) -> LocalFileTarget {
+        LocalFileTarget {
+            path,
+            kind,
+            location: Some(FileLocation { line, column }),
+        }
+    }
+
     #[test]
     fn classifies_directories_including_root_and_dir_symlinks() {
         assert_eq!(
             classify_local_file_url_with_host("file:///", false, "workstation"),
-            Some(LocalFileTarget {
-                path: PathBuf::from("/"),
-                kind: LocalFileKind::Directory,
-            })
+            Some(target(PathBuf::from("/"), LocalFileKind::Directory))
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -916,13 +1179,10 @@ mod tests {
         let link = dir.path().join("folder-link");
         symlink(&subdir, &link).unwrap();
 
-        for target in [&subdir, &link] {
+        for path in [&subdir, &link] {
             assert_eq!(
-                classify_local_file_url_with_host(&file_url_for(target), false, "workstation"),
-                Some(LocalFileTarget {
-                    path: canonical.clone(),
-                    kind: LocalFileKind::Directory,
-                })
+                classify_local_file_url_with_host(&file_url_for(path), false, "workstation"),
+                Some(target(canonical.clone(), LocalFileKind::Directory))
             );
         }
     }
@@ -931,48 +1191,59 @@ mod tests {
     fn classifies_safe_text_media_and_pdf_files() {
         let dir = tempfile::tempdir().unwrap();
         let large_text = vec![b'a'; 8192];
-        let files: &[(&str, &[u8])] = &[
-            ("notes.txt", b"hello world\n"),
-            ("empty.txt", b""),
-            ("large.txt", &large_text),
-            ("plain_notes", b"just notes\n"),
-            ("README.md", b"# Title\n"),
-            ("comment.md", b"<!-- comment -->\n# Heading\n"),
+        let files: &[(&str, &[u8], LocalFileKind)] = &[
+            ("notes.txt", b"hello world\n", LocalFileKind::SafeText),
+            ("empty.txt", b"", LocalFileKind::SafeText),
+            ("large.txt", &large_text, LocalFileKind::SafeText),
+            ("plain_notes", b"just notes\n", LocalFileKind::SafeText),
+            ("README.md", b"# Title\n", LocalFileKind::SafeText),
+            (
+                "comment.md",
+                b"<!-- comment -->\n# Heading\n",
+                LocalFileKind::SafeText,
+            ),
             (
                 "changes.diff",
                 b"--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-a\n+b\n",
+                LocalFileKind::SafeText,
             ),
-            ("data.json", b"{\"ok\": true}\n"),
+            ("data.json", b"{\"ok\": true}\n", LocalFileKind::SafeText),
             (
                 "schema.json",
                 b"{\"$schema\": \"https://example.com/schema.json\"}\n",
+                LocalFileKind::SafeText,
             ),
-            ("Cargo.toml", b"[package]\nname = \"limux\"\n"),
-            ("config.yaml", b"key: value\n"),
-            ("settings.yml", b"key: value\n"),
-            ("main.rs", b"fn main() {}\n"),
-            ("lib.rs", b"#![allow(dead_code)]\nfn main() {}\n"),
-            ("app.dart", b"void main() {}\n"),
-            ("doc.pdf", b"%PDF-1.7\n%....\n"),
-            ("pic.png", SAMPLE_PNG),
-            ("movie.mkv", SAMPLE_MKV),
-            ("clip.ogg", SAMPLE_OGG),
-            ("clip.oga", SAMPLE_OGG),
-            ("clip.opus", SAMPLE_OGG),
-            ("sound.wav", SAMPLE_WAV),
+            (
+                "Cargo.toml",
+                b"[package]\nname = \"limux\"\n",
+                LocalFileKind::SafeText,
+            ),
+            ("config.yaml", b"key: value\n", LocalFileKind::SafeText),
+            ("settings.yml", b"key: value\n", LocalFileKind::SafeText),
+            ("main.rs", b"fn main() {}\n", LocalFileKind::SafeText),
+            (
+                "lib.rs",
+                b"#![allow(dead_code)]\nfn main() {}\n",
+                LocalFileKind::SafeText,
+            ),
+            ("app.dart", b"void main() {}\n", LocalFileKind::SafeText),
+            ("doc.pdf", b"%PDF-1.7\n%....\n", LocalFileKind::SafeMedia),
+            ("pic.png", SAMPLE_PNG, LocalFileKind::SafeMedia),
+            ("movie.mkv", SAMPLE_MKV, LocalFileKind::SafeMedia),
+            ("clip.ogg", SAMPLE_OGG, LocalFileKind::SafeMedia),
+            ("clip.oga", SAMPLE_OGG, LocalFileKind::SafeMedia),
+            ("clip.opus", SAMPLE_OGG, LocalFileKind::SafeMedia),
+            ("sound.wav", SAMPLE_WAV, LocalFileKind::SafeMedia),
         ];
 
-        for (name, content) in files {
+        for (name, content, expected_kind) in files {
             let path = dir.path().join(name);
             write_file(&path, content, 0o644);
             let canonical = fs::canonicalize(&path).unwrap();
             assert_eq!(
                 classify_local_file_url_with_host(&file_url_for(&path), false, "workstation"),
-                Some(LocalFileTarget {
-                    path: canonical,
-                    kind: LocalFileKind::SafeFile,
-                }),
-                "expected SafeFile for {name}"
+                Some(target(canonical, *expected_kind)),
+                "expected {expected_kind:?} for {name}"
             );
         }
 
@@ -981,10 +1252,10 @@ mod tests {
         symlink(&safe_target, &link).unwrap();
         assert_eq!(
             classify_local_file_url_with_host(&file_url_for(&link), false, "workstation"),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&safe_target).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&safe_target).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
 
         let movie = dir.path().join("movie.mkv");
@@ -992,22 +1263,47 @@ mod tests {
         symlink(&movie, &extless_link).unwrap();
         assert_eq!(
             classify_local_file_url_with_host(&file_url_for(&extless_link), false, "workstation"),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&movie).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&movie).unwrap(),
+                LocalFileKind::SafeMedia
+            ))
         );
     }
 
     #[test]
     fn executable_and_special_permission_bits_are_unsafe() {
         let dir = tempfile::tempdir().unwrap();
-        for (name, content, mode) in [
-            ("exec_txt.txt", b"hello\n".as_slice(), 0o755),
-            ("other_exec.txt", b"hello\n".as_slice(), 0o641),
-            ("group_exec.png", SAMPLE_PNG, 0o654),
-            ("setuid.txt", b"hello\n".as_slice(), 0o4644),
-            ("setgid.txt", b"hello\n".as_slice(), 0o2644),
+        for (name, content, mode, expected_kind) in [
+            (
+                "exec_txt.txt",
+                b"hello\n".as_slice(),
+                0o755,
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "other_exec.txt",
+                b"hello\n".as_slice(),
+                0o641,
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "group_exec.png",
+                SAMPLE_PNG,
+                0o654,
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "setuid.txt",
+                b"hello\n".as_slice(),
+                0o4644,
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "setgid.txt",
+                b"hello\n".as_slice(),
+                0o2644,
+                LocalFileKind::UnsafeText,
+            ),
         ] {
             let path = dir.path().join(name);
             write_file(&path, content, mode);
@@ -1015,9 +1311,8 @@ mod tests {
                 classify_local_file_url_with_host(&file_url_for(&path), false, "workstation")
                     .unwrap();
             assert_eq!(
-                resolved.kind,
-                LocalFileKind::UnsafeFile,
-                "expected UnsafeFile for {name} mode {mode:o}"
+                resolved.kind, expected_kind,
+                "expected {expected_kind:?} for {name} mode {mode:o}"
             );
         }
     }
@@ -1025,40 +1320,81 @@ mod tests {
     #[test]
     fn unsafe_extensions_dotfiles_and_non_utf8_names_are_unsafe() {
         let dir = tempfile::tempdir().unwrap();
-        let cases: &[(&[u8], &[u8])] = &[
-            (b".directory", b"[Desktop Entry]\nIcon=folder\n"),
-            (b".bash", b"echo hi\n"),
-            (b".desktop", b"plain text\n"),
-            (b"app.desktop", b"[Desktop Entry]\nName=Test\nExec=sh\n"),
-            (b"app.kdelnk", b"[Desktop Entry]\nName=Test\nExec=sh\n"),
-            (b"run.sh", b"echo hi\n"),
-            (b"run.ash", b"echo hi\n"),
-            (b"script.py", b"print('hi')\n"),
-            (b"script.js", b"console.log(1)\n"),
-            (b"script.rb", b"puts 1\n"),
-            (b"script.pl", b"print 1;\n"),
-            (b"script.raku", b"say 1;\n"),
-            (b"mix.exs", b"defmodule Mix do end\n"),
-            (b"build.sc", b"println(1)\n"),
-            (b"page.php", b"<?php echo 1;\n"),
-            (b"index.html", b"<!doctype html><script></script>\n"),
+        let cases: &[(&[u8], &[u8], LocalFileKind)] = &[
+            (
+                b".directory",
+                b"[Desktop Entry]\nIcon=folder\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (b".bash", b"echo hi\n", LocalFileKind::UnsafeText),
+            (b".desktop", b"plain text\n", LocalFileKind::UnsafeText),
+            (
+                b"app.desktop",
+                b"[Desktop Entry]\nName=Test\nExec=sh\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                b"app.kdelnk",
+                b"[Desktop Entry]\nName=Test\nExec=sh\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (b"run.sh", b"echo hi\n", LocalFileKind::UnsafeText),
+            (b"run.ash", b"echo hi\n", LocalFileKind::UnsafeText),
+            (b"script.py", b"print('hi')\n", LocalFileKind::UnsafeText),
+            (b"script.js", b"console.log(1)\n", LocalFileKind::UnsafeText),
+            (b"script.rb", b"puts 1\n", LocalFileKind::UnsafeText),
+            (b"script.pl", b"print 1;\n", LocalFileKind::UnsafeText),
+            (b"script.raku", b"say 1;\n", LocalFileKind::UnsafeText),
+            (
+                b"mix.exs",
+                b"defmodule Mix do end\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (b"build.sc", b"println(1)\n", LocalFileKind::UnsafeText),
+            (b"page.php", b"<?php echo 1;\n", LocalFileKind::UnsafeText),
+            (
+                b"index.html",
+                b"<!doctype html><script></script>\n",
+                LocalFileKind::UnsafeText,
+            ),
             (
                 b"icon.svg",
                 b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+                LocalFileKind::UnsafeText,
             ),
-            (b"doc.xml", b"<root/>\n"),
-            (b"program.exe", b"MZ\x90\x00"),
-            (b"pkg.deb", b"!<arch>\n"),
-            (b"app.jar", b"PK\x03\x04\x00\x00"),
-            (b"demo.service", b"[Unit]\nDescription=x\n"),
-            (b"archive.zip", b"PK\x03\x04\x00\x00"),
-            (b"blob.bin", b"\x01\x02\x00\x03\x04\xFF"),
-            (b"bad\xffname.bash", b"echo hi\n"),
-            (b"bad\xffname.exs", b"defmodule M do end\n"),
-            (b"bad\xffname.sc", b"println(1)\n"),
+            (b"doc.xml", b"<root/>\n", LocalFileKind::UnsafeText),
+            (b"program.exe", b"MZ\x90\x00", LocalFileKind::UnsafeFile),
+            (b"pkg.deb", b"!<arch>\n", LocalFileKind::UnsafeFile),
+            (b"app.jar", b"PK\x03\x04\x00\x00", LocalFileKind::UnsafeFile),
+            (
+                b"demo.service",
+                b"[Unit]\nDescription=x\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                b"archive.zip",
+                b"PK\x03\x04\x00\x00",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                b"blob.bin",
+                b"\x01\x02\x00\x03\x04\xFF",
+                LocalFileKind::UnsafeFile,
+            ),
+            (b"bad\xffname.bash", b"echo hi\n", LocalFileKind::UnsafeText),
+            (
+                b"bad\xffname.exs",
+                b"defmodule M do end\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                b"bad\xffname.sc",
+                b"println(1)\n",
+                LocalFileKind::UnsafeText,
+            ),
         ];
 
-        for (name, content) in cases {
+        for (name, content, expected_kind) in cases {
             let path = dir.path().join(OsStr::from_bytes(name));
             write_file(&path, content, 0o644);
             let resolved =
@@ -1066,8 +1402,8 @@ mod tests {
                     .unwrap();
             assert_eq!(
                 resolved.kind,
-                LocalFileKind::UnsafeFile,
-                "expected UnsafeFile for {:?}",
+                *expected_kind,
+                "expected {expected_kind:?} for {:?}",
                 OsStr::from_bytes(name)
             );
         }
@@ -1076,69 +1412,171 @@ mod tests {
     #[test]
     fn spoofed_content_and_symlinks_are_unsafe() {
         let dir = tempfile::tempdir().unwrap();
-        let spoofed: &[(&str, &[u8])] = &[
-            ("shebang.txt", b"#!/bin/sh\necho pwn\n"),
-            ("bom-shebang.txt", b"\xEF\xBB\xBF#!/usr/bin/env sh\n"),
-            ("desktop.txt", b"\n[Desktop Entry]\nExec=id\n"),
-            ("html.txt", b"<!doctype html><script>alert(1)</script>"),
-            ("evil.md", b"<!DOCTYPE html><script>alert(1)</script>"),
+        let spoofed: &[(&str, &[u8], LocalFileKind)] = &[
+            (
+                "shebang.txt",
+                b"#!/bin/sh\necho pwn\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "bom-shebang.txt",
+                b"\xEF\xBB\xBF#!/usr/bin/env sh\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "desktop.txt",
+                b"\n[Desktop Entry]\nExec=id\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "html.txt",
+                b"<!doctype html><script>alert(1)</script>",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "evil.md",
+                b"<!DOCTYPE html><script>alert(1)</script>",
+                LocalFileKind::UnsafeText,
+            ),
             (
                 "svg.txt",
                 b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+                LocalFileKind::UnsafeText,
             ),
             (
                 "xhtml.txt",
                 b"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd\"><html xmlns=\"http://www.w3.org/1999/xhtml\"/>\n",
+                LocalFileKind::UnsafeText,
             ),
             (
                 "polyglot.html",
                 b"{\"$schema\": \"x\"}\n<!DOCTYPE html><html><script>alert(1)</script></html>",
+                LocalFileKind::UnsafeText,
             ),
-            ("polyglot.py", b"{\"$schema\": \"x\"}\nimport os\n"),
-            ("polyglot.exe", b"{\"$schema\": \"x\"}\n"),
-            ("polyglot.service", b"{\"$schema\": \"x\"}\n[Unit]\n"),
+            (
+                "polyglot.py",
+                b"{\"$schema\": \"x\"}\nimport os\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "polyglot.exe",
+                b"{\"$schema\": \"x\"}\n",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "polyglot.service",
+                b"{\"$schema\": \"x\"}\n[Unit]\n",
+                LocalFileKind::UnsafeText,
+            ),
             (
                 "polyglot-ogg.html",
                 b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x1e\x01vorbis",
+                LocalFileKind::UnsafeFile,
             ),
-            ("jnlp.txt", b"<jnlp spec=\"1.0\"/>"),
+            (
+                "jnlp.txt",
+                b"<jnlp spec=\"1.0\"/>",
+                LocalFileKind::UnsafeText,
+            ),
             (
                 "xslt.txt",
                 b"<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\"/>",
+                LocalFileKind::UnsafeText,
             ),
             (
                 "bookmarks.txt",
                 b"<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<script></script>",
+                LocalFileKind::UnsafeText,
             ),
-            ("flatpakref.txt", b"[Flatpak Ref]\nName=x\n"),
-            ("flatpakrepo.txt", b"[Flatpak Repo]\nTitle=x\n"),
-            ("powershell.txt", b"#Requires -PSEdition Core\n"),
-            ("dbus.txt", b"[D-BUS Service]\nName=x\n"),
-            ("unit.txt", b"[Unit]\nDescription=x\n"),
-            ("url.txt", b"[InternetShortcut]\nURL=x\n"),
-            ("postscript.txt", b"%!PS-Adobe-3.0\n"),
-            ("fake-mkv.png", SAMPLE_MKV),
-            ("fake-ogg.png", SAMPLE_OGG),
-            ("elf.png", b"\x7fELF\x02\x01\x01\x00"),
-            ("elf.txt", b"\x7fELF\x02\x01\x01\x00"),
-            ("pe.png", b"MZ\x90\x00\x03\x00\x00\x00"),
-            ("pe.txt", b"MZ\x90\x00\x03\x00\x00\x00"),
-            ("macho.png", b"\xCF\xFA\xED\xFE\x07\x00\x00\x01"),
-            ("macho.txt", b"\xCF\xFA\xED\xFE\x07\x00\x00\x01"),
-            ("class.png", b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D"),
-            ("class.txt", b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D"),
-            ("nul.txt", b"hello\x00world"),
+            (
+                "flatpakref.txt",
+                b"[Flatpak Ref]\nName=x\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "flatpakrepo.txt",
+                b"[Flatpak Repo]\nTitle=x\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "powershell.txt",
+                b"#Requires -PSEdition Core\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "dbus.txt",
+                b"[D-BUS Service]\nName=x\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "unit.txt",
+                b"[Unit]\nDescription=x\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "url.txt",
+                b"[InternetShortcut]\nURL=x\n",
+                LocalFileKind::UnsafeText,
+            ),
+            (
+                "postscript.txt",
+                b"%!PS-Adobe-3.0\n",
+                LocalFileKind::UnsafeText,
+            ),
+            ("fake-mkv.png", SAMPLE_MKV, LocalFileKind::UnsafeFile),
+            ("fake-ogg.png", SAMPLE_OGG, LocalFileKind::UnsafeFile),
+            (
+                "elf.png",
+                b"\x7fELF\x02\x01\x01\x00",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "elf.txt",
+                b"\x7fELF\x02\x01\x01\x00",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "pe.png",
+                b"MZ\x90\x00\x03\x00\x00\x00",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "pe.txt",
+                b"MZ\x90\x00\x03\x00\x00\x00",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "macho.png",
+                b"\xCF\xFA\xED\xFE\x07\x00\x00\x01",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "macho.txt",
+                b"\xCF\xFA\xED\xFE\x07\x00\x00\x01",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "class.png",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+                LocalFileKind::UnsafeFile,
+            ),
+            (
+                "class.txt",
+                b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D",
+                LocalFileKind::UnsafeFile,
+            ),
+            ("nul.txt", b"hello\x00world", LocalFileKind::UnsafeFile),
         ];
 
-        for (name, content) in spoofed {
+        for (name, content, expected_kind) in spoofed {
             let path = dir.path().join(name);
             write_file(&path, content, 0o644);
             assert_eq!(
                 classify_local_file_url_with_host(&file_url_for(&path), false, "workstation")
                     .unwrap()
                     .kind,
-                LocalFileKind::UnsafeFile,
-                "expected UnsafeFile for spoofed {name}"
+                *expected_kind,
+                "expected {expected_kind:?} for spoofed {name}"
             );
         }
 
@@ -1174,8 +1612,8 @@ mod tests {
                 classify_local_file_url_with_host(&file_url_for(link), false, "workstation")
                     .unwrap()
                     .kind,
-                LocalFileKind::UnsafeFile,
-                "expected UnsafeFile for symlink {}",
+                LocalFileKind::UnsafeText,
+                "expected UnsafeText for symlink {}",
                 link.display()
             );
         }
@@ -1234,23 +1672,18 @@ mod tests {
         write_file(&spaced_notes, b"spaced\n", 0o644);
         symlink(&cwd_notes, &link).unwrap();
 
-        let expected = |path: &Path, kind| {
-            Some(LocalFileTarget {
-                path: fs::canonicalize(path).unwrap(),
-                kind,
-            })
+        let expected = |path: &Path, kind| Some(target(fs::canonicalize(path).unwrap(), kind));
+        let expected_at = |path: &Path, kind, line, col| {
+            Some(target_at(fs::canonicalize(path).unwrap(), kind, line, col))
         };
 
         assert_eq!(
             classify_plain("/", None, None),
-            Some(LocalFileTarget {
-                path: PathBuf::from("/"),
-                kind: LocalFileKind::Directory,
-            })
+            Some(target(PathBuf::from("/"), LocalFileKind::Directory))
         );
         assert_eq!(
             classify_plain(&spaced_notes.to_string_lossy(), None, None),
-            expected(&spaced_notes, LocalFileKind::SafeFile)
+            expected(&spaced_notes, LocalFileKind::SafeText)
         );
         assert_eq!(
             classify_plain(&spaced.to_string_lossy(), None, None),
@@ -1258,57 +1691,54 @@ mod tests {
         );
         assert_eq!(
             classify_plain(&link.to_string_lossy(), None, None),
-            expected(&cwd_notes, LocalFileKind::SafeFile)
+            expected(&cwd_notes, LocalFileKind::SafeText)
         );
 
         assert_eq!(
             classify_local_link("/", None, false),
-            Some(LocalFileTarget {
-                path: PathBuf::from("/"),
-                kind: LocalFileKind::Directory,
-            })
+            Some(target(PathBuf::from("/"), LocalFileKind::Directory))
         );
         assert_eq!(classify_local_link("/", None, true), None);
 
-        for (raw, target) in [
+        for (raw, expected_target) in [
             ("~", expected(&home, LocalFileKind::Directory)),
             ("~/", expected(&home, LocalFileKind::Directory)),
             (
                 "~/notes.txt",
-                expected(&home_notes, LocalFileKind::SafeFile),
+                expected(&home_notes, LocalFileKind::SafeText),
             ),
             (
                 "~/notes.txt:42",
-                expected(&home_notes, LocalFileKind::SafeFile),
+                expected_at(&home_notes, LocalFileKind::SafeText, 42, None),
             ),
             ("$HOME", expected(&home, LocalFileKind::Directory)),
             ("$HOME/", expected(&home, LocalFileKind::Directory)),
             (
                 "$HOME/notes.txt",
-                expected(&home_notes, LocalFileKind::SafeFile),
+                expected(&home_notes, LocalFileKind::SafeText),
             ),
             (
                 "$HOME/notes.txt:42",
-                expected(&home_notes, LocalFileKind::SafeFile),
+                expected_at(&home_notes, LocalFileKind::SafeText, 42, None),
             ),
             (
                 "$HOME/notes.txt.   ",
-                expected(&home_notes, LocalFileKind::SafeFile),
+                expected(&home_notes, LocalFileKind::SafeText),
             ),
             ("$PWD", expected(&cwd, LocalFileKind::Directory)),
             ("$PWD/", expected(&cwd, LocalFileKind::Directory)),
             (
                 "$PWD/notes.txt",
-                expected(&cwd_notes, LocalFileKind::SafeFile),
+                expected(&cwd_notes, LocalFileKind::SafeText),
             ),
             (
                 "$PWD/notes.txt:42",
-                expected(&cwd_notes, LocalFileKind::SafeFile),
+                expected_at(&cwd_notes, LocalFileKind::SafeText, 42, None),
             ),
         ] {
             assert_eq!(
                 classify_plain(raw, Some(&cwd), Some(&home)),
-                target,
+                expected_target,
                 "failed for {raw}"
             );
         }
@@ -1381,29 +1811,29 @@ mod tests {
         write_file(&notes, b"notes\n", 0o644);
 
         for (raw, expected_path, expected_kind) in [
-            ("./notes.txt", notes.as_path(), LocalFileKind::SafeFile),
-            ("../sibling.txt", sibling.as_path(), LocalFileKind::SafeFile),
+            ("./notes.txt", notes.as_path(), LocalFileKind::SafeText),
+            ("../sibling.txt", sibling.as_path(), LocalFileKind::SafeText),
             (
                 ".config/app.toml",
                 dot_config.as_path(),
-                LocalFileKind::SafeFile,
+                LocalFileKind::SafeText,
             ),
-            ("src/main.rs", src_main.as_path(), LocalFileKind::SafeFile),
-            ("README.md", readme.as_path(), LocalFileKind::SafeFile),
+            ("src/main.rs", src_main.as_path(), LocalFileKind::SafeText),
+            ("README.md", readme.as_path(), LocalFileKind::SafeText),
             (
                 "./my folder/notes.txt",
                 spaced.as_path(),
-                LocalFileKind::SafeFile,
+                LocalFileKind::SafeText,
             ),
             (".", cwd.as_path(), LocalFileKind::Directory),
             ("..", root, LocalFileKind::Directory),
         ] {
             assert_eq!(
                 classify_plain(raw, Some(&cwd), None),
-                Some(LocalFileTarget {
-                    path: fs::canonicalize(expected_path).unwrap(),
-                    kind: expected_kind,
-                }),
+                Some(target(
+                    fs::canonicalize(expected_path).unwrap(),
+                    expected_kind
+                )),
                 "failed for {raw}"
             );
         }
@@ -1415,6 +1845,7 @@ mod tests {
         let cwd = dir.path();
         fs::create_dir_all(cwd.join("src")).unwrap();
         fs::create_dir_all(cwd.join("my folder")).unwrap();
+        fs::create_dir_all(cwd.join("sub")).unwrap();
 
         let src_main = cwd.join("src/main.rs");
         let readme = cwd.join("README.md");
@@ -1433,27 +1864,50 @@ mod tests {
         write_file(&other_ten, b"other ten\n", 0o644);
 
         let spaced_with_pos = format!("{}:5:3", spaced.to_string_lossy());
-        for (raw, expected) in [
-            ("src/main.rs:42", src_main.as_path()),
-            ("src/main.rs:42:10", src_main.as_path()),
-            ("src/main.rs:42:0", src_main.as_path()),
-            ("README.md:10", readme.as_path()),
-            ("README.md:42:10", readme.as_path()),
-            ("README.md:42:10.   ", readme.as_path()),
-            (spaced_with_pos.as_str(), spaced.as_path()),
-            ("report:42", report_literal.as_path()),
-            ("report:10:20", report_plain.as_path()),
-            ("other:10:20", other_ten.as_path()),
+        for (raw, expected, expected_loc) in [
+            ("src/main.rs:42", src_main.as_path(), Some((42, None))),
+            (
+                "src/main.rs:42:10",
+                src_main.as_path(),
+                Some((42, Some(10))),
+            ),
+            ("src/main.rs:42:0", src_main.as_path(), Some((42, None))),
+            ("README.md:10", readme.as_path(), Some((10, None))),
+            ("README.md:42:10", readme.as_path(), Some((42, Some(10)))),
+            (
+                "README.md:42:10.   ",
+                readme.as_path(),
+                Some((42, Some(10))),
+            ),
+            (
+                spaced_with_pos.as_str(),
+                spaced.as_path(),
+                Some((5, Some(3))),
+            ),
+            ("report:42", report_literal.as_path(), None),
+            ("report:10:20", report_plain.as_path(), Some((10, Some(20)))),
+            ("other:10:20", other_ten.as_path(), Some((20, None))),
         ] {
+            let location = expected_loc.map(|(line, column)| FileLocation { line, column });
             assert_eq!(
                 classify_plain(raw, Some(cwd), None),
                 Some(LocalFileTarget {
                     path: fs::canonicalize(expected).unwrap(),
-                    kind: LocalFileKind::SafeFile,
+                    kind: LocalFileKind::SafeText,
+                    location,
                 }),
                 "failed for {raw}"
             );
         }
+
+        // Directories never keep a line/column location.
+        assert_eq!(
+            classify_plain("sub:42", Some(cwd), None),
+            Some(target(
+                fs::canonicalize(cwd.join("sub")).unwrap(),
+                LocalFileKind::Directory
+            ))
+        );
 
         // Bare `report:0` is blocked as a non-line-col suffix before disk probing;
         // `./report:0` is not stripped and opens only if the literal file exists.
@@ -1464,10 +1918,10 @@ mod tests {
         write_file(&report_zero, b"zero\n", 0o644);
         assert_eq!(
             classify_plain("./report:0", Some(cwd), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&report_zero).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&report_zero).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
     }
 
@@ -1488,31 +1942,52 @@ mod tests {
         write_file(&spacey, b"spacey\n", 0o644);
         write_file(&dotty, b"dotty\n", 0o644);
 
-        for (raw, expected, kind) in [
-            ("./notes.txt   ", notes.as_path(), LocalFileKind::SafeFile),
-            ("./notes.txt.   ", notes.as_path(), LocalFileKind::SafeFile),
+        for (raw, expected, kind, location) in [
+            (
+                "./notes.txt   ",
+                notes.as_path(),
+                LocalFileKind::SafeText,
+                None,
+            ),
+            (
+                "./notes.txt.   ",
+                notes.as_path(),
+                LocalFileKind::SafeText,
+                None,
+            ),
             (
                 "src/main.rs:42.   ",
                 src_main.as_path(),
-                LocalFileKind::SafeFile,
+                LocalFileKind::SafeText,
+                Some(FileLocation {
+                    line: 42,
+                    column: None,
+                }),
             ),
             (
                 "src/main.rs,   ",
                 src_main.as_path(),
-                LocalFileKind::SafeFile,
+                LocalFileKind::SafeText,
+                None,
             ),
-            ("spacey ", spacey.as_path(), LocalFileKind::SafeFile),
-            ("dotty.   ", dotty.as_path(), LocalFileKind::SafeFile),
-            (".   ", cwd, LocalFileKind::Directory),
-            ("..   ", cwd.parent().unwrap(), LocalFileKind::Directory),
-            ("./.   ", cwd, LocalFileKind::Directory),
-            ("sub/..   ", cwd, LocalFileKind::Directory),
+            ("spacey ", spacey.as_path(), LocalFileKind::SafeText, None),
+            ("dotty.   ", dotty.as_path(), LocalFileKind::SafeText, None),
+            (".   ", cwd, LocalFileKind::Directory, None),
+            (
+                "..   ",
+                cwd.parent().unwrap(),
+                LocalFileKind::Directory,
+                None,
+            ),
+            ("./.   ", cwd, LocalFileKind::Directory, None),
+            ("sub/..   ", cwd, LocalFileKind::Directory, None),
         ] {
             assert_eq!(
                 classify_plain(raw, Some(cwd), None),
                 Some(LocalFileTarget {
                     path: fs::canonicalize(expected).unwrap(),
                     kind,
+                    location,
                 }),
                 "failed for {raw:?}"
             );
@@ -1536,16 +2011,22 @@ mod tests {
         write_file(&repo_main, b"fn main() {}\n", 0o644);
         write_file(&repo_notes, b"root notes\n", 0o644);
 
-        for raw in ["src/main.rs", "src/main.rs:42"] {
-            assert_eq!(
-                classify_plain(raw, Some(&sub), None),
-                Some(LocalFileTarget {
-                    path: fs::canonicalize(&repo_main).unwrap(),
-                    kind: LocalFileKind::SafeFile,
-                }),
-                "failed for {raw}"
-            );
-        }
+        assert_eq!(
+            classify_plain("src/main.rs", Some(&sub), None),
+            Some(target(
+                fs::canonicalize(&repo_main).unwrap(),
+                LocalFileKind::SafeText
+            ))
+        );
+        assert_eq!(
+            classify_plain("src/main.rs:42", Some(&sub), None),
+            Some(target_at(
+                fs::canonicalize(&repo_main).unwrap(),
+                LocalFileKind::SafeText,
+                42,
+                None
+            ))
+        );
         // Explicit dot-relative paths stay anchored to cwd.
         assert_eq!(classify_plain("./notes.txt", Some(&sub), None), None);
         assert_eq!(classify_plain("../notes.txt", Some(&sub), None), None);
@@ -1560,10 +2041,12 @@ mod tests {
         write_file(&wt_lib, b"pub fn ok() {}\n", 0o644);
         assert_eq!(
             classify_plain("src/lib.rs:3", Some(&wt_sub), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&wt_lib).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target_at(
+                fs::canonicalize(&wt_lib).unwrap(),
+                LocalFileKind::SafeText,
+                3,
+                None
+            ))
         );
 
         // Nested repos stop at the inner `.git`.
@@ -1576,10 +2059,10 @@ mod tests {
         write_file(&inner_lib, b"pub fn inner() {}\n", 0o644);
         assert_eq!(
             classify_plain("src/lib.rs", Some(&inner_sub), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&inner_lib).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&inner_lib).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
         assert_eq!(classify_plain("notes.txt", Some(&inner_sub), None), None);
         assert_eq!(classify_plain("notes.txt", Some(&inner), None), None);
@@ -1612,39 +2095,50 @@ mod tests {
         write_file(&sub_notes, b"sub\n", 0o644);
         write_file(&real_a_notes, b"real a\n", 0o644);
 
-        for raw in ["a/src/main.rs", "b/src/main.rs", "a/src/main.rs:12:4"] {
+        for (raw, loc) in [
+            ("a/src/main.rs", None),
+            ("b/src/main.rs", None),
+            (
+                "a/src/main.rs:12:4",
+                Some(FileLocation {
+                    line: 12,
+                    column: Some(4),
+                }),
+            ),
+        ] {
             assert_eq!(
                 classify_plain(raw, Some(&sub), None),
                 Some(LocalFileTarget {
                     path: fs::canonicalize(&repo_main).unwrap(),
-                    kind: LocalFileKind::SafeFile,
+                    kind: LocalFileKind::SafeText,
+                    location: loc,
                 }),
                 "failed for {raw}"
             );
         }
         assert_eq!(
             classify_plain("a/notes.txt", Some(&sub), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&real_a_notes).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&real_a_notes).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
         assert_eq!(
             classify_plain("b/notes.txt", Some(&sub), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&sub_notes).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&sub_notes).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
 
         // When directory `a/` genuinely exists under cwd it opens normally;
         // when it does not exist, `a/` and `b/` must not strip to cwd itself.
         assert_eq!(
             classify_plain("a/", Some(&sub), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(sub.join("a")).unwrap(),
-                kind: LocalFileKind::Directory,
-            })
+            Some(target(
+                fs::canonicalize(sub.join("a")).unwrap(),
+                LocalFileKind::Directory
+            ))
         );
         let abs_tail = fs::canonicalize(&repo_main).unwrap();
         let abs_tail = abs_tail.strip_prefix("/").unwrap().to_string_lossy();
@@ -1675,10 +2169,10 @@ mod tests {
         }
         assert_eq!(
             classify_plain("a/./notes.txt", Some(&sub), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&real_a_notes).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&real_a_notes).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
         for rejected in [
             "a/./repo_only.txt".to_string(),
@@ -1701,10 +2195,10 @@ mod tests {
         write_file(&plain_notes, b"plain\n", 0o644);
         assert_eq!(
             classify_plain("b/notes.txt", Some(&plain_dir), None),
-            Some(LocalFileTarget {
-                path: fs::canonicalize(&plain_notes).unwrap(),
-                kind: LocalFileKind::SafeFile,
-            })
+            Some(target(
+                fs::canonicalize(&plain_notes).unwrap(),
+                LocalFileKind::SafeText
+            ))
         );
     }
 
@@ -1814,10 +2308,10 @@ mod tests {
         for valid in ["./foo.localhost:10", &dot_localhost.to_string_lossy()] {
             assert_eq!(
                 classify_plain(valid, Some(&cwd), Some(&home)),
-                Some(LocalFileTarget {
-                    path: fs::canonicalize(&dot_localhost).unwrap(),
-                    kind: LocalFileKind::SafeFile,
-                }),
+                Some(target(
+                    fs::canonicalize(&dot_localhost).unwrap(),
+                    LocalFileKind::SafeText
+                )),
                 "should accept {valid}"
             );
         }
@@ -1845,10 +2339,10 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
 
         for (raw, expected_kind) in [
-            ("./evil.sh:5", LocalFileKind::UnsafeFile),
-            ("app.desktop:2", LocalFileKind::UnsafeFile),
-            ("./evil.desktop:10", LocalFileKind::UnsafeFile),
-            ("exec.txt:3", LocalFileKind::UnsafeFile),
+            ("./evil.sh:5", LocalFileKind::UnsafeText),
+            ("app.desktop:2", LocalFileKind::UnsafeText),
+            ("./evil.desktop:10", LocalFileKind::UnsafeText),
+            ("exec.txt:3", LocalFileKind::UnsafeText),
             ("./pipe", LocalFileKind::Special),
         ] {
             assert_eq!(
@@ -1857,5 +2351,441 @@ mod tests {
                 "unexpected kind for {raw}"
             );
         }
+
+        assert_eq!(
+            classify_plain("./evil.sh:5", Some(cwd), None)
+                .unwrap()
+                .location,
+            Some(FileLocation {
+                line: 5,
+                column: None
+            })
+        );
+
+        let icon_to_script = cwd.join("icon.png");
+        let bin_to_script = cwd.join("foo.bin");
+        let script_to_notes = cwd.join("script.sh");
+        let empty_exe = cwd.join("empty.exe");
+        let shebang_exec_notes = cwd.join("shebang_notes.txt");
+
+        symlink(&script, &icon_to_script).unwrap();
+        symlink(&script, &bin_to_script).unwrap();
+        symlink(&safe, &script_to_notes).unwrap();
+        write_file(&empty_exe, b"", 0o644);
+        write_file(&shebang_exec_notes, b"#!/bin/sh\necho hi\n", 0o755);
+
+        for (raw, expected_kind) in [
+            ("./icon.png", LocalFileKind::UnsafeFile),
+            ("./foo.bin", LocalFileKind::UnsafeFile),
+            ("./script.sh", LocalFileKind::UnsafeText),
+            ("./empty.exe", LocalFileKind::UnsafeFile),
+            ("./shebang_notes.txt", LocalFileKind::UnsafeText),
+        ] {
+            assert_eq!(
+                classify_plain(raw, Some(cwd), None).unwrap().kind,
+                expected_kind,
+                "unexpected kind for {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_header_allows_split_utf8_at_read_limit_and_rejects_binary() {
+        let mut split_utf8 = vec![b'a'; HEADER_READ_LIMIT - 1];
+        split_utf8.push(0xC3); // first byte of UTF-8 'é'
+        assert!(is_text_header(&split_utf8));
+
+        let mut truncated_short = b"abc".to_vec();
+        truncated_short.push(0xC3);
+        assert!(!is_text_header(&truncated_short));
+        assert!(!is_text_header(b"hello\xFFworld"));
+        assert!(!is_text_header(b"hello\x07world"));
+        assert!(!is_text_header(b"hello\x7Fworld"));
+        assert!(is_text_header(b"line1\r\nline2\t\x0Cok"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let long_utf8_sh = dir.path().join("long_utf8.sh");
+        let mut content = vec![b'a'; HEADER_READ_LIMIT - 1];
+        content.extend_from_slice("é tail\n".as_bytes());
+        write_file(&long_utf8_sh, &content, 0o644);
+        assert_eq!(
+            classify_plain(&long_utf8_sh.to_string_lossy(), None, None)
+                .unwrap()
+                .kind,
+            LocalFileKind::UnsafeText
+        );
+
+        let bad_utf8_sh = dir.path().join("bad_utf8.sh");
+        write_file(&bad_utf8_sh, b"hello\xFFworld\n", 0o644);
+        assert_eq!(
+            classify_plain(&bad_utf8_sh.to_string_lossy(), None, None)
+                .unwrap()
+                .kind,
+            LocalFileKind::UnsafeFile
+        );
+
+        let latin1_txt = dir.path().join("notes-latin1.txt");
+        write_file(&latin1_txt, b"caf\xE9\n", 0o644);
+        assert_eq!(
+            classify_plain(&latin1_txt.to_string_lossy(), None, None)
+                .unwrap()
+                .kind,
+            LocalFileKind::SafeText
+        );
+
+        let ansi_log = dir.path().join("build.log");
+        write_file(&ansi_log, b"\x1b[32mok\x1b[0m\n", 0o644);
+        assert_eq!(
+            classify_plain(&ansi_log.to_string_lossy(), None, None)
+                .unwrap()
+                .kind,
+            LocalFileKind::UnsafeFile
+        );
+    }
+
+    #[test]
+    fn resolve_split_cwd_skips_non_utf8_and_relative_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        write_file(&file, b"hello\n", 0o644);
+
+        let mut bad_cwd_bytes = dir.path().as_os_str().as_bytes().to_vec();
+        bad_cwd_bytes.extend_from_slice(b"/bad\xFF");
+        let bad_cwd = PathBuf::from(OsString::from_vec(bad_cwd_bytes));
+        fs::create_dir(&bad_cwd).unwrap();
+
+        assert_eq!(
+            resolve_split_cwd(Some(&bad_cwd), &file),
+            dir.path().to_str()
+        );
+        assert_eq!(
+            resolve_split_cwd(Some(Path::new(".")), &file),
+            dir.path().to_str()
+        );
+        assert_eq!(
+            resolve_split_cwd(Some(dir.path()), &file),
+            dir.path().to_str()
+        );
+    }
+
+    #[test]
+    fn plans_local_file_dispatch_safely_for_all_kinds_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let utf8_file = dir.path().join("notes.txt");
+        write_file(&utf8_file, b"hi\n", 0o644);
+        let mut non_utf8_bytes = dir.path().as_os_str().as_bytes().to_vec();
+        non_utf8_bytes.extend_from_slice(b"/bad\xFF.sh");
+        let non_utf8_file = PathBuf::from(OsString::from_vec(non_utf8_bytes));
+
+        let auto_cfg = FileOpenConfig::default();
+        let loc = Some(FileLocation {
+            line: 7,
+            column: Some(2),
+        });
+        let mk_target = |path: &Path, kind, location| LocalFileTarget {
+            path: path.to_path_buf(),
+            kind,
+            location,
+        };
+
+        // UnsafeText never falls back to LaunchPath.
+        let unsafe_utf8 = mk_target(&utf8_file, LocalFileKind::UnsafeText, loc);
+        let unsafe_non_utf8 = mk_target(&non_utf8_file, LocalFileKind::UnsafeText, None);
+        assert_eq!(
+            plan_local_file_dispatch(
+                &unsafe_utf8,
+                LocalFileAction::Configured,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::RevealInFolder(utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &unsafe_non_utf8,
+                LocalFileAction::Configured,
+                Some(dir.path()),
+                &auto_cfg,
+                Some("nvim".into()),
+            ),
+            LocalFileDispatch::RevealInFolder(non_utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &unsafe_utf8,
+                LocalFileAction::Configured,
+                Some(dir.path()),
+                &auto_cfg,
+                Some("code".into()),
+            ),
+            LocalFileDispatch::ExternalEditor {
+                command: "code".into(),
+                path: utf8_file.clone(),
+                location: loc,
+                unsafe_text: true,
+            }
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &unsafe_utf8,
+                LocalFileAction::Configured,
+                Some(dir.path()),
+                &auto_cfg,
+                Some("nvim".into()),
+            ),
+            LocalFileDispatch::TerminalSplit {
+                cwd: dir.path().to_str().map(str::to_string),
+                command: file_editor::build_terminal_split_command("nvim", &utf8_file, loc)
+                    .unwrap(),
+            }
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &unsafe_utf8,
+                LocalFileAction::DefaultApp,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::RevealInFolder(utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &unsafe_utf8,
+                LocalFileAction::ShowInFolder,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::RevealInFolder(utf8_file.clone())
+        );
+
+        // SafeText falls back to LaunchPath.
+        let safe_utf8 = mk_target(&utf8_file, LocalFileKind::SafeText, loc);
+        let safe_non_utf8 = mk_target(&non_utf8_file, LocalFileKind::SafeText, None);
+        assert_eq!(
+            plan_local_file_dispatch(
+                &safe_utf8,
+                LocalFileAction::Configured,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::LaunchPath(utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &safe_non_utf8,
+                LocalFileAction::Configured,
+                Some(dir.path()),
+                &auto_cfg,
+                Some("nvim".into()),
+            ),
+            LocalFileDispatch::LaunchPath(non_utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &safe_utf8,
+                LocalFileAction::Configured,
+                Some(dir.path()),
+                &auto_cfg,
+                Some("code".into()),
+            ),
+            LocalFileDispatch::ExternalEditor {
+                command: "code".into(),
+                path: utf8_file.clone(),
+                location: loc,
+                unsafe_text: false,
+            }
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &safe_utf8,
+                LocalFileAction::DefaultApp,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::LaunchPath(utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(
+                &safe_utf8,
+                LocalFileAction::ShowInFolder,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::RevealInFolder(utf8_file.clone())
+        );
+
+        // SafeMedia bypasses editor config.
+        let media = mk_target(&utf8_file, LocalFileKind::SafeMedia, None);
+        assert_eq!(
+            plan_local_file_dispatch(
+                &media,
+                LocalFileAction::Configured,
+                None,
+                &auto_cfg,
+                Some("code".into())
+            ),
+            LocalFileDispatch::LaunchPath(utf8_file.clone())
+        );
+        assert_eq!(
+            plan_local_file_dispatch(&media, LocalFileAction::ShowInFolder, None, &auto_cfg, None),
+            LocalFileDispatch::RevealInFolder(utf8_file.clone())
+        );
+
+        // UnsafeFile always reveals in folder.
+        let unsafe_file = mk_target(&utf8_file, LocalFileKind::UnsafeFile, None);
+        for action in [
+            LocalFileAction::Configured,
+            LocalFileAction::DefaultApp,
+            LocalFileAction::ShowInFolder,
+        ] {
+            assert_eq!(
+                plan_local_file_dispatch(
+                    &unsafe_file,
+                    action,
+                    None,
+                    &auto_cfg,
+                    Some("code".into())
+                ),
+                LocalFileDispatch::RevealInFolder(utf8_file.clone())
+            );
+        }
+
+        // Directory always launches directly.
+        let folder = mk_target(dir.path(), LocalFileKind::Directory, None);
+        for action in [LocalFileAction::Configured, LocalFileAction::ShowInFolder] {
+            assert_eq!(
+                plan_local_file_dispatch(&folder, action, None, &auto_cfg, Some("code".into())),
+                LocalFileDispatch::LaunchPath(dir.path().to_path_buf())
+            );
+        }
+
+        // Special launches its parent directory (or Noop for `/`).
+        let special = mk_target(&utf8_file, LocalFileKind::Special, None);
+        assert_eq!(
+            plan_local_file_dispatch(&special, LocalFileAction::Configured, None, &auto_cfg, None),
+            LocalFileDispatch::LaunchPath(dir.path().to_path_buf())
+        );
+        let root_special = mk_target(Path::new("/"), LocalFileKind::Special, None);
+        assert_eq!(
+            plan_local_file_dispatch(
+                &root_special,
+                LocalFileAction::Configured,
+                None,
+                &auto_cfg,
+                None
+            ),
+            LocalFileDispatch::Noop
+        );
+    }
+
+    #[test]
+    fn menu_kind_matches_file_kind_and_editor_availability() {
+        let cfg = FileOpenConfig::default();
+        let utf8 = PathBuf::from("/tmp/notes.txt");
+        let non_utf8 = PathBuf::from(OsString::from_vec(b"/tmp/bad\xFF.sh".to_vec()));
+        let mk = |path: &PathBuf, kind| LocalFileTarget {
+            path: path.clone(),
+            kind,
+            location: None,
+        };
+
+        for (kind, editor, expected) in [
+            (LocalFileKind::Directory, None, LocalFileMenuKind::Directory),
+            (
+                LocalFileKind::Directory,
+                Some("nvim"),
+                LocalFileMenuKind::Directory,
+            ),
+            (
+                LocalFileKind::SafeText,
+                None,
+                LocalFileMenuKind::OpenDefaultOnly,
+            ),
+            (
+                LocalFileKind::SafeText,
+                Some("nvim"),
+                LocalFileMenuKind::OpenInEditorOrDefault,
+            ),
+            (
+                LocalFileKind::SafeMedia,
+                None,
+                LocalFileMenuKind::OpenDefaultOnly,
+            ),
+            (
+                LocalFileKind::SafeMedia,
+                Some("nvim"),
+                LocalFileMenuKind::OpenDefaultOnly,
+            ),
+            (
+                LocalFileKind::UnsafeText,
+                None,
+                LocalFileMenuKind::ShowInFolderOnly,
+            ),
+            (
+                LocalFileKind::UnsafeText,
+                Some("nvim"),
+                LocalFileMenuKind::OpenInEditorOnly,
+            ),
+            (
+                LocalFileKind::UnsafeFile,
+                None,
+                LocalFileMenuKind::ShowInFolderOnly,
+            ),
+            (
+                LocalFileKind::UnsafeFile,
+                Some("nvim"),
+                LocalFileMenuKind::ShowInFolderOnly,
+            ),
+            (
+                LocalFileKind::Special,
+                None,
+                LocalFileMenuKind::ShowInFolderOnly,
+            ),
+            (
+                LocalFileKind::Special,
+                Some("nvim"),
+                LocalFileMenuKind::ShowInFolderOnly,
+            ),
+        ] {
+            let target = mk(&utf8, kind);
+            assert_eq!(
+                menu_kind_with_editor(&target, &cfg, editor.map(str::to_string)),
+                expected,
+                "kind={kind:?} editor={editor:?}"
+            );
+        }
+
+        // Non-UTF-8 paths cannot run in a terminal split, so menu must match fallback.
+        assert_eq!(
+            menu_kind_with_editor(
+                &mk(&non_utf8, LocalFileKind::UnsafeText),
+                &cfg,
+                Some("nvim".into())
+            ),
+            LocalFileMenuKind::ShowInFolderOnly
+        );
+        assert_eq!(
+            menu_kind_with_editor(
+                &mk(&non_utf8, LocalFileKind::SafeText),
+                &cfg,
+                Some("nvim".into())
+            ),
+            LocalFileMenuKind::OpenDefaultOnly
+        );
+        // External editors preserve raw OsStr bytes, so non-UTF-8 paths remain eligible.
+        assert_eq!(
+            menu_kind_with_editor(
+                &mk(&non_utf8, LocalFileKind::UnsafeText),
+                &cfg,
+                Some("code".into())
+            ),
+            LocalFileMenuKind::OpenInEditorOnly
+        );
     }
 }
