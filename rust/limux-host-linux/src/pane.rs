@@ -25,6 +25,7 @@ use crate::layout_state::{
     new_tab_id, PaneState, RestorableAgentState, TabContentState, TabState as SavedTabState,
 };
 use crate::link_uri;
+use crate::local_file_link;
 use crate::shortcut_config::{NormalizedShortcut, ResolvedShortcutConfig, ShortcutId};
 use crate::tab_activity::TabActivity;
 use crate::terminal::{self, LinkOpenRequest, TerminalCallbacks};
@@ -1945,6 +1946,19 @@ fn make_terminal_callbacks(
         on_open_url: Box::new({
             let pane_outer = internals.pane_outer.clone();
             move |url, request| {
+                if local_file_link::is_file_url(url) {
+                    let Some(target) = local_file_link::classify_local_file_url(url, is_ssh) else {
+                        eprintln!("limux: refusing to open local file URL: {url:?}");
+                        return;
+                    };
+                    let pane_widget = pane_outer.upcast_ref::<gtk::Widget>();
+                    if request == LinkOpenRequest::ShowInFolder {
+                        local_file_link::show_local_file_in_folder(pane_widget, &target);
+                    } else {
+                        local_file_link::open_local_file(pane_widget, &target);
+                    }
+                    return;
+                }
                 let configured_destination = (callbacks_for_open_url.current_config)()
                     .borrow()
                     .links
@@ -1962,6 +1976,9 @@ fn make_terminal_callbacks(
                     open_url_in_external_browser(url);
                 }
             }
+        }),
+        classify_local_file_link: Box::new(move |url| {
+            local_file_link::classify_local_file_url(url, is_ssh).map(|target| target.kind())
         }),
         on_open_browser_here: Box::new({
             let pane_outer = internals.pane_outer.clone();
@@ -2054,6 +2071,7 @@ fn resolved_link_destination(
     let destination = match request {
         LinkOpenRequest::Configured => configured,
         LinkOpenRequest::Destination(destination) => destination,
+        LinkOpenRequest::ShowInFolder => return None,
     }
     .effective(cfg!(feature = "webkit"));
     if destination == LinkOpenDestination::BrowserTab && !link_uri::is_embedded_browser_url(url) {
@@ -2062,7 +2080,7 @@ fn resolved_link_destination(
     Some(destination)
 }
 
-fn spawn_xdg_open(url: &str) {
+pub(crate) fn spawn_xdg_open(url: &str) {
     // Fallback: spawn xdg-open. Loses activation but at least delivers the URL
     // in AppImage / sandboxed contexts where the bundled GIO can't dispatch.
     // Reap the child in a detached thread — xdg-open exits as soon as it
@@ -5871,6 +5889,18 @@ mod tests {
                 LinkOpenDestination::DefaultBrowser,
                 LinkOpenRequest::Configured,
                 "file:///etc/passwd",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_link_destination_rejects_show_in_folder_requests() {
+        assert_eq!(
+            resolved_link_destination(
+                LinkOpenDestination::BrowserTab,
+                LinkOpenRequest::ShowInFolder,
+                "https://example.com",
             ),
             None
         );

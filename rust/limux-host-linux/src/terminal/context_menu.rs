@@ -170,6 +170,14 @@ pub(super) fn show_terminal_context_menu(
     }
 }
 
+pub(super) fn local_file_context_menu_items(kind: LocalFileKind) -> &'static [&'static str] {
+    match kind {
+        LocalFileKind::Directory => &["Open Folder"],
+        LocalFileKind::SafeFile => &["Open", "Show in Folder"],
+        LocalFileKind::UnsafeFile | LocalFileKind::Special => &["Show in Folder"],
+    }
+}
+
 pub(super) fn build_terminal_context_menu(
     gl_area: &gtk::GLArea,
     overlay: &gtk::Overlay,
@@ -192,6 +200,13 @@ pub(super) fn build_terminal_context_menu(
     }
     if url.as_deref().is_some_and(link_uri::is_safe_external_url) {
         items.push(("Open in", true));
+    } else if let Some(kind) = url
+        .as_deref()
+        .and_then(|url| (callbacks.borrow().classify_local_file_link)(url))
+    {
+        for label in local_file_context_menu_items(kind) {
+            items.push((label, true));
+        }
     }
     items.extend([
         ("Paste", true),
@@ -323,6 +338,16 @@ pub(super) fn build_terminal_context_menu(
                             }
                         }
                     }
+                    "Open" | "Open Folder" => {
+                        if let Some(url) = url.as_deref() {
+                            (cb.borrow().on_open_url)(url, LinkOpenRequest::Configured);
+                        }
+                    }
+                    "Show in Folder" => {
+                        if let Some(url) = url.as_deref() {
+                            (cb.borrow().on_open_url)(url, LinkOpenRequest::ShowInFolder);
+                        }
+                    }
                     "Paste" => paste_clipboard(surface, &cb),
                     "Browser" => {
                         let callbacks = cb.borrow();
@@ -430,4 +455,29 @@ pub(super) fn build_terminal_context_menu(
     }
 
     popover
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_file_context_menu_items, LocalFileKind};
+
+    #[test]
+    fn local_file_context_menu_items_match_target_kind() {
+        assert_eq!(
+            local_file_context_menu_items(LocalFileKind::Directory),
+            &["Open Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileKind::SafeFile),
+            &["Open", "Show in Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileKind::UnsafeFile),
+            &["Show in Folder"]
+        );
+        assert_eq!(
+            local_file_context_menu_items(LocalFileKind::Special),
+            &["Show in Folder"]
+        );
+    }
 }
