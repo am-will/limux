@@ -34,10 +34,12 @@ mod gui_hooks;
 mod navigation_notifications;
 mod session_persistence;
 mod sidebar_groups;
+mod standalone_terminal;
 pub(crate) use navigation_notifications::find_gl_area;
 use navigation_notifications::*;
 pub(crate) use session_persistence::request_session_save;
 use session_persistence::*;
+pub(crate) use standalone_terminal::build_standalone_terminal_window;
 
 const PANE_CREATE_COMMAND_READY_INTERVAL_MS: u64 = 50;
 const PANE_CREATE_COMMAND_READY_ATTEMPTS: u32 = 40;

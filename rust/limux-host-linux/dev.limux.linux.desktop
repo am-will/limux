@@ -12,3 +12,13 @@ Keywords=terminal;multiplexer;ghostty;workspace;
 StartupNotify=true
 StartupWMClass=dev.limux.linux
 X-GNOME-UsesNotifications=true
+X-TerminalArgExec=-e
+X-TerminalArgAppId=--app-id=
+X-TerminalArgTitle=--title=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--hold
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=limux

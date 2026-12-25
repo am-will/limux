@@ -52,6 +52,30 @@ Paste (`Ctrl+Shift+V`, or **Paste** in the terminal menu) can turn a copied imag
 
 Paste does not press Enter. Limux does not detect an `ssh` or container command that you type yourself. Use a persistent SSH tab when the file has to be on another machine. The Flatpak build writes a local image on the host. See [ssh.md](ssh.md#clipboard-images) for paths, lifetime, and limits.
 
+## Open a single terminal
+
+Any of these options opens one terminal in its own window, separate from your workspaces. It never restores or changes your saved session, whether or not Limux is already running, and `limux` commands do not control it.
+
+```bash
+limux --working-directory ~/src/project       # your shell, in that directory
+limux --title Monitor -e btop                 # a command, run without a shell
+limux --hold -e cargo test                    # stay open when the command ends
+```
+
+| Option | Effect |
+|---|---|
+| `-e <command> [args...]`, `-- <command> [args...]` | Run the command with exactly these arguments. Must come last. |
+| `--working-directory <dir>`, `--dir <dir>` | Start in this directory. A relative path is resolved against the current one. |
+| `--app-id <id>`, `--class <id>` | Set the Wayland app ID for window rules. It needs at least two dot-separated parts, such as `org.example.Monitor`. |
+| `--title <title>` | Keep this window title instead of following the terminal's. |
+| `--hold` | Keep the window open after the process ends. |
+
+The window closes when its process ends. A command that cannot start, or fails as soon as it starts, stays open with its exit code, and so does any command with `--hold`. Press Enter to close the window. With `-e`, `limux` then exits with the command's exit code.
+
+Limux adds a title bar unless the desktop draws its own (KDE Plasma on Wayland) or is Hyprland.
+
+The desktop entry declares these options for `xdg-terminal-exec`. To make Limux your default terminal there, put `dev.limux.linux.desktop` first in `~/.config/xdg-terminals.list`.
+
 ## Bring the window forward
 
 Bind a desktop shortcut to this command to bring the running Limux window forward. It does not open another instance or change the selected workspace or tab.
@@ -68,7 +92,13 @@ The command uses the control socket. To target one instance:
 limux --socket /path/to/instance.sock activate
 ```
 
-An explicit `--socket` takes precedence over `LIMUX_SOCKET`, `LIMUX_SOCKET_PATH`, and the default runtime socket. If no instance listens there, the command fails with a socket connection error. It never launches an instance. Plain `limux` still launches the app, and you can run independent instances.
+An explicit `--socket` takes precedence over `LIMUX_SOCKET`, `LIMUX_SOCKET_PATH`, and the default runtime socket. If no instance listens there, the command fails with a socket connection error. Add `--launch` to start Limux instead, so one shortcut both opens it and brings it forward:
+
+```bash
+limux activate --launch
+```
+
+Plain `limux` still launches the app, and you can run independent instances.
 
 Limux forwards `XDG_ACTIVATION_TOKEN`, or `DESKTOP_STARTUP_ID` when there is no token, to GTK. Your compositor decides whether to grant focus, especially on Wayland, where a global shortcut may need a valid activation token. Success means that Limux asked to be presented, not that it received focus.
 

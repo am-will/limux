@@ -23,7 +23,7 @@ pub(super) const EXITED_TAB_CSS_CLASS: &str = "limux-tab-exited";
 const EXIT_BANNER_CSS_CLASS: &str = "limux-exit-banner";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ExitDisposition {
+pub(crate) enum ExitDisposition {
     /// Remove the tab as before (and the project with its last terminal,
     /// unless the keep-open setting is on).
     Close,
@@ -34,7 +34,7 @@ pub(super) enum ExitDisposition {
 
 /// Who saw a terminal's process end.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ExitSeen {
+pub(crate) enum ExitSeen {
     /// The tab was the active tab of a pane shown in the active project of
     /// the active window.
     Watched,
@@ -46,7 +46,7 @@ pub(super) enum ExitSeen {
 
 /// `exit` is `None` when the surface asked to close itself rather than its
 /// child exiting; that is always a close.
-pub(super) fn exit_disposition(exit: Option<ChildExit>, seen: ExitSeen) -> ExitDisposition {
+pub(crate) fn exit_disposition(exit: Option<ChildExit>, seen: ExitSeen) -> ExitDisposition {
     let Some(exit) = exit else {
         return ExitDisposition::Close;
     };
@@ -69,7 +69,7 @@ pub(super) fn exit_failed(code: Option<u32>) -> bool {
     code.is_some_and(|code| code != 0)
 }
 
-pub(super) fn exit_message(code: u32) -> String {
+pub(crate) fn exit_message(code: u32) -> String {
     if code == 0 {
         "Process exited".to_string()
     } else {
@@ -97,6 +97,37 @@ pub(super) fn restart_button_in(root: &gtk::Widget) -> Option<gtk::Button> {
     None
 }
 
+/// What happened to the process, and a button that closes its terminal.
+pub(crate) struct ExitNotice {
+    pub(crate) root: gtk::Box,
+    pub(crate) close_button: gtk::Button,
+}
+
+pub(crate) fn build_exit_notice(
+    message: &str,
+    close_tooltip: &str,
+    on_close: impl Fn() + 'static,
+) -> ExitNotice {
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    root.add_css_class(EXIT_BANNER_CSS_CLASS);
+    root.add_css_class("osd");
+    root.add_css_class("toolbar");
+    root.set_halign(gtk::Align::Center);
+    root.set_valign(gtk::Align::End);
+    root.set_margin_bottom(16);
+
+    let label = gtk::Label::new(Some(message));
+    label.set_margin_start(6);
+    root.append(&label);
+
+    let close_button = gtk::Button::with_label("Close");
+    close_button.set_tooltip_text(Some(close_tooltip));
+    close_button.connect_clicked(move |_| on_close());
+    root.append(&close_button);
+
+    ExitNotice { root, close_button }
+}
+
 pub(super) struct ExitBanner {
     pub(super) root: gtk::Widget,
     pub(super) restart_button: gtk::Button,
@@ -107,31 +138,15 @@ pub(super) fn build_exit_banner(
     on_restart: impl Fn() + 'static,
     on_close: impl Fn() + 'static,
 ) -> ExitBanner {
-    let banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    banner.add_css_class(EXIT_BANNER_CSS_CLASS);
-    banner.add_css_class("osd");
-    banner.add_css_class("toolbar");
-    banner.set_halign(gtk::Align::Center);
-    banner.set_valign(gtk::Align::End);
-    banner.set_margin_bottom(16);
-
-    let label = gtk::Label::new(Some(message));
-    label.set_margin_start(6);
-    banner.append(&label);
-
+    let notice = build_exit_notice(message, "Close this tab", on_close);
     let restart_button = gtk::Button::with_label("Restart");
     restart_button.add_css_class(EXIT_RESTART_CSS_CLASS);
     restart_button.set_tooltip_text(Some("Start the same command again in this tab"));
     restart_button.connect_clicked(move |_| on_restart());
-    banner.append(&restart_button);
-
-    let close_button = gtk::Button::with_label("Close");
-    close_button.set_tooltip_text(Some("Close this tab"));
-    close_button.connect_clicked(move |_| on_close());
-    banner.append(&close_button);
+    restart_button.insert_before(&notice.root, Some(&notice.close_button));
 
     ExitBanner {
-        root: banner.upcast(),
+        root: notice.root.upcast(),
         restart_button,
     }
 }

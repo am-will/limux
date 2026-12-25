@@ -2196,6 +2196,9 @@ pub struct TerminalCallbacks {
     pub on_split_right: Box<VoidCallback>,
     pub on_split_down: Box<VoidCallback>,
     pub on_open_keybinds: Box<WidgetCallback>,
+    /// Whether the context menu offers what only a workspace pane can do:
+    /// IDs, Browser, splits, Keybinds and opening links in a browser tab.
+    pub in_workspace: bool,
     pub identity: Box<IdentityCallback>,
     /// `Err` means the originating tab no longer exists. That must not become a
     /// local save. Terminals that were never pane tabs are local.
@@ -2219,6 +2222,7 @@ impl TerminalCallbacks {
             on_split_right: Box::new(|| {}),
             on_split_down: Box::new(|| {}),
             on_open_keybinds: Box::new(|_| {}),
+            in_workspace: true,
             identity: Box::new(|| TerminalIdentity {
                 workspace_id: None,
                 surface_id: String::new(),
@@ -2235,6 +2239,10 @@ pub struct TerminalOptions {
     pub suppress_initial_focus: bool,
     pub saved_font_size: Option<f32>,
     pub startup_command: Option<String>,
+    /// Structured command argv executed directly without a shell wrapper
+    /// (used for `-e <cmd> [args...]` standalone launches). Takes precedence
+    /// over `startup_command`.
+    pub startup_argv: Option<Vec<String>>,
     pub initial_input: Option<String>,
     /// Extra environment variables to expose to the spawned shell
     /// (e.g. `LIMUX_WORKSPACE_ID`, `LIMUX_SURFACE_ID`, `LIMUX_PANE_ID`, `LIMUX_SOCKET`).
@@ -2496,6 +2504,7 @@ pub fn create_terminal(
     let saved_font_size = options.saved_font_size;
     let suppress_initial_focus = options.suppress_initial_focus;
     let startup_command = options.startup_command;
+    let startup_argv = options.startup_argv;
     let initial_input = options.initial_input;
     let extra_env = options.extra_env;
     let callbacks = Rc::new(RefCell::new(callbacks));
@@ -2833,7 +2842,11 @@ pub fn create_terminal(
             let hold_config_error = flatpak::enabled() && flatpak::holds_config_error();
             let surface = if flatpak::enabled() {
                 config.wait_after_command = flatpak::wait_after_command(startup_command.as_deref());
-                match flatpak::argv(startup_command.as_deref(), &extra_env) {
+                match flatpak::argv(
+                    startup_command.as_deref(),
+                    startup_argv.as_deref(),
+                    &extra_env,
+                ) {
                     Ok(argv) => {
                         let pointers: Vec<_> = argv.iter().map(|arg| arg.as_ptr()).collect();
                         unsafe {
@@ -2847,6 +2860,28 @@ pub fn create_terminal(
                     }
                     Err(error) => {
                         eprintln!("limux: invalid Flatpak terminal command: {error}");
+                        ptr::null_mut()
+                    }
+                }
+            } else if let Some(argv) = startup_argv.as_deref().filter(|argv| !argv.is_empty()) {
+                match argv
+                    .iter()
+                    .map(|arg| CString::new(arg.as_str()))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(c_argv) => {
+                        let pointers: Vec<_> = c_argv.iter().map(|arg| arg.as_ptr()).collect();
+                        unsafe {
+                            ghostty_surface_new_with_argv(
+                                app,
+                                &config,
+                                pointers.as_ptr(),
+                                pointers.len(),
+                            )
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("limux: invalid terminal command argument: {error}");
                         ptr::null_mut()
                     }
                 }
@@ -3595,6 +3630,53 @@ mod tests {
             child = widget.next_sibling();
         }
         assert_eq!(toasts, 1, "each copy stacked another toast");
+    }
+
+    #[test]
+    #[ignore = "requires a graphical display"]
+    fn context_menu_outside_a_workspace_offers_only_terminal_actions() {
+        gtk::init().expect("GTK display required");
+        let labels = |in_workspace: bool| {
+            let gl_area = gtk::GLArea::new();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&gl_area));
+            let mut callbacks = TerminalCallbacks::disconnected();
+            callbacks.in_workspace = in_workspace;
+            let callbacks = Rc::new(RefCell::new(callbacks));
+            let menu =
+                build_terminal_context_menu(&gl_area, &overlay, None, &callbacks, 10.0, 10.0, 0);
+            let mut labels = Vec::new();
+            let mut child = menu.child().and_then(|items| items.first_child());
+            while let Some(widget) = child {
+                labels.push(if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    button.label().unwrap_or_default().to_string()
+                } else if let Some(button) = widget.downcast_ref::<gtk::MenuButton>() {
+                    button.label().unwrap_or_default().to_string()
+                } else {
+                    "---".to_string()
+                });
+                child = widget.next_sibling();
+            }
+            menu.emit_by_name::<()>("closed", &[]);
+            labels
+        };
+        assert_eq!(labels(false), ["Copy", "Paste", "---", "Clear"]);
+        assert_eq!(
+            labels(true),
+            [
+                "Copy",
+                "Paste",
+                "---",
+                "IDs",
+                "---",
+                "Browser",
+                "Split Right",
+                "Split Down",
+                "Keybinds",
+                "---",
+                "Clear"
+            ]
+        );
     }
 
     #[test]

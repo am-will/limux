@@ -193,18 +193,20 @@ pub(super) fn build_terminal_context_menu(
     if url.as_deref().is_some_and(link_uri::is_safe_external_url) {
         items.push(("Open in", true));
     }
-    items.extend([
-        ("Paste", true),
-        ("---", false),
-        ("IDs", true),
-        ("---", false),
-        ("Browser", true),
-        ("Split Right", true),
-        ("Split Down", true),
-        ("Keybinds", true),
-        ("---", false),
-        ("Clear", true),
-    ]);
+    items.push(("Paste", true));
+    let in_workspace = callbacks.borrow().in_workspace;
+    if in_workspace {
+        items.extend([
+            ("---", false),
+            ("IDs", true),
+            ("---", false),
+            ("Browser", true),
+            ("Split Right", true),
+            ("Split Down", true),
+            ("Keybinds", true),
+        ]);
+    }
+    items.extend([("---", false), ("Clear", true)]);
 
     let identity = (callbacks.borrow().identity)();
     let ids_popover = gtk::Popover::new();
@@ -238,6 +240,7 @@ pub(super) fn build_terminal_context_menu(
     let open_browser_tab_btn = gtk::Button::with_label("Browser tab");
     open_browser_tab_btn.set_sensitive(
         cfg!(feature = "webkit")
+            && in_workspace
             && url
                 .as_deref()
                 .is_some_and(link_uri::is_embedded_browser_url),
