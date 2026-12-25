@@ -118,7 +118,7 @@ struct SurfaceEntry {
     on_open_url: Option<Rc<OpenUrlCallback>>,
     on_close: Option<Box<dyn Fn(Option<ChildExit>)>>,
     exit_reported: Cell<bool>,
-    hold_on_child_exit: bool,
+    hold_config_error: bool,
     clipboard_context: *mut ClipboardContext,
     // Hover URL preview for OSC 8 hyperlinks. The popover is a child of
     // `gl_area` so it inherits libadwaita's popover styling — matching the
@@ -1971,7 +1971,7 @@ unsafe extern "C" fn ghostty_action_cb(
                             .get(&surface_key)
                             .filter(|entry| entry.identity == identity)
                         {
-                            if entry.hold_on_child_exit {
+                            if entry.hold_config_error {
                                 return;
                             }
                             if let Some(cb) = &entry.on_close {
@@ -2196,6 +2196,9 @@ pub struct TerminalCallbacks {
     pub on_split_right: Box<VoidCallback>,
     pub on_split_down: Box<VoidCallback>,
     pub on_open_keybinds: Box<WidgetCallback>,
+    /// Whether the context menu offers what only a workspace pane can do:
+    /// IDs, Browser, splits, Keybinds and opening links in a browser tab.
+    pub in_workspace: bool,
     pub identity: Box<IdentityCallback>,
     /// `Err` means the originating tab no longer exists. That must not become a
     /// local save. Terminals that were never pane tabs are local.
@@ -2219,6 +2222,7 @@ impl TerminalCallbacks {
             on_split_right: Box::new(|| {}),
             on_split_down: Box::new(|| {}),
             on_open_keybinds: Box::new(|_| {}),
+            in_workspace: true,
             identity: Box::new(|| TerminalIdentity {
                 workspace_id: None,
                 surface_id: String::new(),
@@ -2239,9 +2243,6 @@ pub struct TerminalOptions {
     /// (used for `-e <cmd> [args...]` standalone launches). Takes precedence
     /// over `startup_command`.
     pub startup_argv: Option<Vec<String>>,
-    /// Keep the terminal surface open after the child process exits until the
-    /// user presses a key or closes the window (`--hold`).
-    pub wait_after_command: bool,
     pub initial_input: Option<String>,
     /// Extra environment variables to expose to the spawned shell
     /// (e.g. `LIMUX_WORKSPACE_ID`, `LIMUX_SURFACE_ID`, `LIMUX_PANE_ID`, `LIMUX_SOCKET`).
@@ -2504,7 +2505,6 @@ pub fn create_terminal(
     let suppress_initial_focus = options.suppress_initial_focus;
     let startup_command = options.startup_command;
     let startup_argv = options.startup_argv;
-    let wait_after_command = options.wait_after_command;
     let initial_input = options.initial_input;
     let extra_env = options.extra_env;
     let callbacks = Rc::new(RefCell::new(callbacks));
@@ -2840,10 +2840,8 @@ pub fn create_terminal(
             }
 
             let hold_config_error = flatpak::enabled() && flatpak::holds_config_error();
-            let hold_on_child_exit = hold_config_error || wait_after_command;
             let surface = if flatpak::enabled() {
-                config.wait_after_command =
-                    wait_after_command || flatpak::wait_after_command(startup_command.as_deref());
+                config.wait_after_command = flatpak::wait_after_command(startup_command.as_deref());
                 match flatpak::argv(
                     startup_command.as_deref(),
                     startup_argv.as_deref(),
@@ -2866,7 +2864,6 @@ pub fn create_terminal(
                     }
                 }
             } else if let Some(argv) = startup_argv.as_deref().filter(|argv| !argv.is_empty()) {
-                config.wait_after_command = wait_after_command;
                 match argv
                     .iter()
                     .map(|arg| CString::new(arg.as_str()))
@@ -2889,7 +2886,6 @@ pub fn create_terminal(
                     }
                 }
             } else {
-                config.wait_after_command = wait_after_command;
                 unsafe { ghostty_surface_new(app, &config) }
             };
             if surface.is_null() {
@@ -3000,7 +2996,7 @@ pub fn create_terminal(
                             }
                         })),
                         exit_reported: Cell::new(false),
-                        hold_on_child_exit,
+                        hold_config_error,
                         on_close: Some(Box::new({
                             let cb = callbacks.clone();
                             move |exit| {
@@ -3634,6 +3630,53 @@ mod tests {
             child = widget.next_sibling();
         }
         assert_eq!(toasts, 1, "each copy stacked another toast");
+    }
+
+    #[test]
+    #[ignore = "requires a graphical display"]
+    fn context_menu_outside_a_workspace_offers_only_terminal_actions() {
+        gtk::init().expect("GTK display required");
+        let labels = |in_workspace: bool| {
+            let gl_area = gtk::GLArea::new();
+            let overlay = gtk::Overlay::new();
+            overlay.set_child(Some(&gl_area));
+            let mut callbacks = TerminalCallbacks::disconnected();
+            callbacks.in_workspace = in_workspace;
+            let callbacks = Rc::new(RefCell::new(callbacks));
+            let menu =
+                build_terminal_context_menu(&gl_area, &overlay, None, &callbacks, 10.0, 10.0, 0);
+            let mut labels = Vec::new();
+            let mut child = menu.child().and_then(|items| items.first_child());
+            while let Some(widget) = child {
+                labels.push(if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                    button.label().unwrap_or_default().to_string()
+                } else if let Some(button) = widget.downcast_ref::<gtk::MenuButton>() {
+                    button.label().unwrap_or_default().to_string()
+                } else {
+                    "---".to_string()
+                });
+                child = widget.next_sibling();
+            }
+            menu.emit_by_name::<()>("closed", &[]);
+            labels
+        };
+        assert_eq!(labels(false), ["Copy", "Paste", "---", "Clear"]);
+        assert_eq!(
+            labels(true),
+            [
+                "Copy",
+                "Paste",
+                "---",
+                "IDs",
+                "---",
+                "Browser",
+                "Split Right",
+                "Split Down",
+                "Keybinds",
+                "---",
+                "Clear"
+            ]
+        );
     }
 
     #[test]

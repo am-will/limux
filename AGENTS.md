@@ -27,7 +27,10 @@ crate.
 Local debug builds produce two important binaries:
 
 - `target/debug/limux` is the GTK host from `limux-host-linux`; it only accepts
-  GTK/GApplication flags.
+  GTK/GApplication flags and the terminal launch flags (`-e`,
+  `--working-directory`, `--app-id`, `--title`, `--hold`), which open a
+  standalone terminal window without a session or control socket. Both binaries
+  parse those in `rust/limux-protocol/src/launch_options.rs`.
 - `target/debug/limux-cli` is the CLI; use this for subcommands such as
   `identify`, `agent-team`, `notify`, `read-screen`, and `send`.
 

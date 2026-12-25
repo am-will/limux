@@ -1,16 +1,19 @@
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
+use limux_protocol::launch_options::LaunchOptions;
 
 use crate::app_config;
-use crate::launch_options::LaunchOptions;
+use crate::pane::exit_hold::{
+    build_exit_notice, exit_disposition, exit_message, ExitDisposition, ExitSeen,
+};
 use crate::shortcut_config::{self, ResolvedShortcutConfig, ShortcutCommand};
-use crate::terminal::{TerminalCallbacks, TerminalHandle, TerminalOptions};
+use crate::terminal::{ChildExit, TerminalCallbacks, TerminalHandle, TerminalOptions};
 
 use super::{
     app_css, apply_appearance, apply_window_background_class, attach_unix_signal_handler,
@@ -23,24 +26,83 @@ const STANDALONE_DEFAULT_WIDTH: i32 = 900;
 const STANDALONE_DEFAULT_HEIGHT: i32 = 600;
 const DEFAULT_STANDALONE_TITLE: &str = "Limux";
 
-fn resolve_standalone_working_directory(requested: Option<&std::path::Path>) -> Option<PathBuf> {
+fn resolve_standalone_working_directory(requested: Option<&Path>) -> Option<PathBuf> {
+    let requested = requested.and_then(|path| match std::path::absolute(path) {
+        Ok(path) if path.is_dir() => Some(path),
+        _ => {
+            eprintln!(
+                "limux: cannot open directory {}; using the current one",
+                path.display()
+            );
+            None
+        }
+    });
     requested
-        .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .or_else(dirs::home_dir)
 }
 
+/// Whether the window stays open, with a notice, once its process has ended:
+/// always for `--hold`, otherwise for the failures a watched workspace
+/// terminal is held for. `None` is the terminal closing itself.
+fn holds_exit(exit: Option<ChildExit>, hold: bool) -> bool {
+    exit.is_some() && (hold || exit_disposition(exit, ExitSeen::Watched) != ExitDisposition::Close)
+}
+
+/// What the process returns for its command's `code`. Ending an interactive
+/// shell is not a failure, whatever its last command returned.
+fn process_exit_status(code: u32, runs_command: bool) -> i32 {
+    if runs_command {
+        i32::try_from(code).unwrap_or(1)
+    } else {
+        0
+    }
+}
+
+/// True in a Hyprland session, whose tiling layouts have no use for a client
+/// title bar. `HYPRLAND_INSTANCE_SIGNATURE` can outlive its session in the
+/// systemd user environment, so it only counts without a named desktop.
+fn session_is_hyprland(current_desktop: Option<&str>, instance_signature: Option<&str>) -> bool {
+    match current_desktop.filter(|desktop| !desktop.is_empty()) {
+        Some(desktop) => desktop
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("hyprland")),
+        None => instance_signature.is_some_and(|signature| !signature.is_empty()),
+    }
+}
+
+/// Without a title bar the window could not be named, moved or closed with
+/// the mouse, unless the compositor draws one or tiles without them.
+fn wants_title_bar(compositor_decorates: bool, hyprland: bool) -> bool {
+    !compositor_decorates && !hyprland
+}
+
+fn build_title_bar(window: &adw::ApplicationWindow) -> adw::HeaderBar {
+    let title_bar = adw::HeaderBar::new();
+    window
+        .bind_property("fullscreened", &title_bar, "visible")
+        .sync_create()
+        .invert_boolean()
+        .build();
+    title_bar
+}
+
 /// Build an ephemeral, single-pane terminal window for `xdg-terminal-exec` /
-/// `-e` / `--app-id` / `--title` / `--hold` invocations.
+/// `-e` / `--working-directory` / `--app-id` / `--title` / `--hold` launches.
 ///
 /// Unlike the primary workspace manager window, a standalone terminal window:
-/// - has no top bar, sidebar, or tab chrome;
+/// - has no sidebar or tabs, and only a plain title bar, if any;
 /// - never reads or writes `session.json`;
 /// - never binds the primary `limux.sock` control socket;
 /// - propagates OSC 2 terminal title updates to the window title unless
 ///   `--title` was explicitly provided; and
-/// - closes automatically when its command exits unless `--hold` was set.
-pub(super) fn build_standalone_terminal_window(app: &adw::Application, launch: &LaunchOptions) {
+/// - closes when its process exits, unless it failed right away or `--hold`
+///   was set. A command's exit code goes to `exit_status`.
+pub(crate) fn build_standalone_terminal_window(
+    app: &adw::Application,
+    launch: &LaunchOptions,
+    exit_status: &Rc<Cell<i32>>,
+) {
     let display = gtk::gdk::Display::default().expect("display");
     let gnome_interface_settings = gnome_interface_settings();
     let system_prefers_dark = Rc::new(Cell::new(resolve_system_prefers_dark(
@@ -164,15 +226,43 @@ pub(super) fn build_standalone_terminal_window(app: &adw::Application, launch: &
         })
     };
 
+    let terminal_overlay = gtk::Overlay::new();
+    terminal_overlay.set_vexpand(true);
+
     let on_close = {
         let window = window.downgrade();
+        let terminal_overlay = terminal_overlay.downgrade();
+        let exit_status = Rc::clone(exit_status);
+        let hold = launch.hold;
+        let runs_command = launch.command.is_some();
         // Ghostty reports exit while SURFACE_MAP is borrowed; closing the
         // window frees the surface, so defer onto the main loop.
-        Box::new(move |_| {
+        Box::new(move |exit: Option<ChildExit>| {
+            if let Some(exit) = exit {
+                exit_status.set(process_exit_status(exit.code, runs_command));
+            }
             let window = window.clone();
+            let terminal_overlay = terminal_overlay.clone();
             glib::idle_add_local_once(move || {
-                if let Some(window) = window.upgrade() {
-                    window.close();
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                match (exit, terminal_overlay.upgrade()) {
+                    (Some(exit), Some(overlay)) if holds_exit(Some(exit), hold) => {
+                        let window = window.downgrade();
+                        let notice = build_exit_notice(
+                            &exit_message(exit.code),
+                            "Close this window",
+                            move || {
+                                if let Some(window) = window.upgrade() {
+                                    window.close();
+                                }
+                            },
+                        );
+                        overlay.add_overlay(&notice.root);
+                        notice.close_button.grab_focus();
+                    }
+                    _ => window.close(),
                 }
             });
         })
@@ -189,7 +279,7 @@ pub(super) fn build_standalone_terminal_window(app: &adw::Application, launch: &
         TerminalOptions {
             saved_font_size,
             startup_argv: launch.command.clone(),
-            wait_after_command: launch.hold,
+            extra_env: crate::terminal_child_environment_overrides(),
             ..TerminalOptions::default()
         },
         TerminalCallbacks {
@@ -199,13 +289,25 @@ pub(super) fn build_standalone_terminal_window(app: &adw::Application, launch: &
                 crate::pane::open_url_in_external_browser(url);
             }),
             copy_selection_to_clipboard,
+            in_workspace: false,
             ..TerminalCallbacks::disconnected()
         },
     );
 
     install_standalone_key_capture(&window, &terminal.handle, &shortcuts);
 
-    window.set_content(Some(&terminal.root));
+    terminal_overlay.set_child(Some(&terminal.root));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let compositor_decorates = compositor_provides_decorations();
+    let hyprland = session_is_hyprland(
+        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
+    );
+    if wants_title_bar(compositor_decorates, hyprland) {
+        content.append(&build_title_bar(&window));
+    }
+    content.append(&terminal_overlay);
+    window.set_content(Some(&content));
 
     {
         let handle = terminal.handle.clone();
@@ -225,7 +327,7 @@ pub(super) fn build_standalone_terminal_window(app: &adw::Application, launch: &
 
     window.present();
 
-    if compositor_provides_decorations() {
+    if compositor_decorates {
         if let Some(surface) = window.surface() {
             if let Ok(toplevel) = surface.downcast::<gtk::gdk::Toplevel>() {
                 toplevel.set_decorated(true);
@@ -308,5 +410,65 @@ fn dispatch_standalone_shortcut(
             }
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn exit(code: u32, runtime_ms: u64) -> Option<ChildExit> {
+        Some(ChildExit {
+            code,
+            runtime: Duration::from_millis(runtime_ms),
+        })
+    }
+
+    #[test]
+    fn only_quick_failures_and_hold_keep_the_window() {
+        assert!(holds_exit(exit(127, 5), false), "command not found");
+        assert!(!holds_exit(exit(0, 5), false));
+        assert!(!holds_exit(exit(1, 60_000), false));
+        assert!(holds_exit(exit(0, 60_000), true));
+        assert!(holds_exit(exit(1, 60_000), true));
+        assert!(!holds_exit(None, true), "the terminal closed itself");
+    }
+
+    #[test]
+    fn exit_status_is_the_commands_but_not_a_shells() {
+        assert_eq!(process_exit_status(7, true), 7);
+        assert_eq!(process_exit_status(0, true), 0);
+        assert_eq!(process_exit_status(u32::MAX, true), 1);
+        assert_eq!(process_exit_status(130, false), 0);
+    }
+
+    #[test]
+    fn working_directory_is_absolute_and_falls_back_when_missing() {
+        let current = std::env::current_dir().unwrap();
+        let resolve = |path: &str| resolve_standalone_working_directory(Some(Path::new(path)));
+        assert_eq!(resolve("."), Some(current.clone()));
+        assert_eq!(resolve("src"), Some(current.join("src")));
+        assert_eq!(resolve("/"), Some(PathBuf::from("/")));
+        assert_eq!(resolve("/no/such/directory"), Some(current.clone()));
+        assert_eq!(resolve_standalone_working_directory(None), Some(current));
+    }
+
+    #[test]
+    fn title_bar_everywhere_but_hyprland_and_compositor_decorations() {
+        assert!(wants_title_bar(false, false));
+        assert!(!wants_title_bar(true, false));
+        assert!(!wants_title_bar(false, true));
+    }
+
+    #[test]
+    fn hyprland_is_the_current_desktop_not_a_stale_signature() {
+        assert!(session_is_hyprland(Some("Hyprland"), None));
+        assert!(session_is_hyprland(Some("wlroots:hyprland"), None));
+        assert!(session_is_hyprland(None, Some("abc_123")));
+        assert!(session_is_hyprland(Some(""), Some("abc_123")));
+        assert!(!session_is_hyprland(Some("GNOME"), Some("abc_123")));
+        assert!(!session_is_hyprland(None, None));
+        assert!(!session_is_hyprland(None, Some("")));
     }
 }

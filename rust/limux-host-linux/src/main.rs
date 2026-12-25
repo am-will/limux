@@ -7,7 +7,6 @@ mod gui_hooks;
 mod ime;
 mod input_seats;
 mod keybind_editor;
-mod launch_options;
 mod layout_state;
 mod link_uri;
 mod omarchy_theme;
@@ -31,7 +30,8 @@ mod x11_cursor_errors;
 
 use adw::prelude::*;
 use libadwaita as adw;
-use std::cell::OnceCell;
+use limux_protocol::launch_options::parse_launch_args;
+use std::cell::{Cell, OnceCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -147,6 +147,37 @@ fn sanitize_terminal_child_env() {
     // Limux is often launched from another TUI agent session. NO_COLOR belongs
     // to that launcher process, not to future shells inside this terminal app.
     std::env::remove_var("NO_COLOR");
+}
+
+/// A standalone terminal belongs to no workspace. One started from inside a
+/// pane must not pass on that pane's identity or socket, or `limux` commands
+/// run in it would act on the pane. Call this before any thread starts.
+fn clear_inherited_workspace_env() {
+    for name in [
+        "LIMUX_WORKSPACE_ID",
+        "LIMUX_SURFACE_ID",
+        "LIMUX_PANE_ID",
+        "LIMUX_TAB_ID",
+        "LIMUX_SOCKET",
+        "LIMUX_SOCKET_PATH",
+    ] {
+        std::env::remove_var(name);
+    }
+}
+
+/// The application ID to register: the requested one, or Limux's own when GTK
+/// would reject it.
+fn resolve_application_id(requested: Option<&str>) -> &str {
+    let Some(requested) = requested else {
+        return APP_ID;
+    };
+    if adw::gio::Application::id_is_valid(requested) {
+        return requested;
+    }
+    eprintln!(
+        "limux: ignoring invalid --app-id '{requested}' (must be a valid D-Bus application ID with at least two dot-separated segments); using '{APP_ID}'"
+    );
+    APP_ID
 }
 
 const PIXBUF_MODULE_FILE: &str = "GDK_PIXBUF_MODULE_FILE";
@@ -280,15 +311,19 @@ fn main() {
     if let Some(code) = browser_sandbox::run_if_requested() {
         std::process::exit(code);
     }
-    let parsed_args = match launch_options::parse_host_args(std::env::args()) {
+    let args: Vec<String> = std::env::args().collect();
+    let parsed_args = match parse_launch_args(args.get(1..).unwrap_or_default()) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("limux: {error}");
             std::process::exit(2);
         }
     };
-    // Handle --version flag (only before -e / --)
-    if parsed_args.show_version {
+    if parsed_args
+        .other
+        .iter()
+        .any(|arg| arg == "--version" || arg == "-v")
+    {
         println!("Limux {VERSION}");
         return;
     }
@@ -296,6 +331,9 @@ fn main() {
     prepare_ghostty_runtime();
     release_pixbuf_module_file();
     sanitize_terminal_child_env();
+    if parsed_args.options.is_standalone_terminal() {
+        clear_inherited_workspace_env();
+    }
     // Snapshot browser runtime flags before stripping the launcher sentinel so
     // shells never inherit it while deferring the WebKit sandbox probe until a
     // browser surface is actually requested.
@@ -305,31 +343,40 @@ fn main() {
     // Initialize Ghostty before GTK app starts
     terminal::init_ghostty();
 
-    let (application_id, app_id_warning) = parsed_args
-        .launch
-        .resolve_application_id(APP_ID, adw::gio::Application::id_is_valid);
-    if let Some(warning) = app_id_warning {
-        eprintln!("limux: {warning}");
-    }
-
     let app = adw::Application::builder()
-        .application_id(application_id)
+        .application_id(resolve_application_id(
+            parsed_args.options.app_id.as_deref(),
+        ))
         .flags(adw::gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
     let input_seat_bridge = Rc::new(OnceCell::new());
     let input_seat_bridge_for_activate = Rc::clone(&input_seat_bridge);
-    let launch_options = parsed_args.launch;
+    let launch_options = parsed_args.options;
+    let exit_status = Rc::new(Cell::new(0));
+    let exit_status_for_activate = Rc::clone(&exit_status);
     app.connect_activate(move |app| {
         if input_seat_bridge_for_activate.get().is_none() {
             let bridge = gtk4::gdk::Display::default()
                 .and_then(|display| input_seats::InputSeatRemovalBridge::install(&display));
             let _ = input_seat_bridge_for_activate.set(bridge);
         }
-        window::build_window_with_options(app, &launch_options);
+        if launch_options.is_standalone_terminal() {
+            window::build_standalone_terminal_window(
+                app,
+                &launch_options,
+                &exit_status_for_activate,
+            );
+        } else {
+            window::build_window(app);
+        }
     });
-    app.run_with_args(&parsed_args.gtk_args);
+    let gtk_args: Vec<String> = args.into_iter().take(1).chain(parsed_args.other).collect();
+    app.run_with_args(&gtk_args);
     browser_sandbox::cancel_and_join_on_shutdown();
+    if exit_status.get() != 0 {
+        std::process::exit(exit_status.get());
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +476,38 @@ mod tests {
             Some(value) => std::env::set_var("NO_COLOR", value),
             None => std::env::remove_var("NO_COLOR"),
         }
+    }
+
+    #[test]
+    fn standalone_terminals_do_not_inherit_a_parent_pane() {
+        let _lock = GHOSTTY_ENV_LOCK
+            .lock()
+            .expect("terminal env test lock poisoned");
+        let names = [
+            "LIMUX_WORKSPACE_ID",
+            "LIMUX_SURFACE_ID",
+            "LIMUX_PANE_ID",
+            "LIMUX_TAB_ID",
+            "LIMUX_SOCKET",
+            "LIMUX_SOCKET_PATH",
+        ];
+        let _guard = EnvGuard::capture(&names);
+        for name in names {
+            std::env::set_var(name, "parent");
+        }
+
+        clear_inherited_workspace_env();
+
+        for name in names {
+            assert!(std::env::var_os(name).is_none(), "{name} leaked");
+        }
+    }
+
+    #[test]
+    fn application_id_falls_back_when_the_requested_one_is_invalid() {
+        assert_eq!(resolve_application_id(None), APP_ID);
+        assert_eq!(resolve_application_id(Some("TUI.float")), "TUI.float");
+        assert_eq!(resolve_application_id(Some("single-word")), APP_ID);
     }
 
     #[test]

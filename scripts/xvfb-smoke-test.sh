@@ -429,6 +429,7 @@ for regression in \
   terminal::tests::clipboard_toast_never_retains_its_terminal \
   terminal::tests::repeated_copies_show_a_single_clipboard_toast \
   terminal::tests::context_menu_never_retains_its_terminal \
+  terminal::tests::context_menu_outside_a_workspace_offers_only_terminal_actions \
   terminal::tests::context_menu_the_compositor_refuses_is_detached \
   terminal::tests::detach_after_repaint_waits_for_a_frame_without_the_widget \
   terminal::tests::keys_without_a_limux_action_reach_the_program \
@@ -1381,6 +1382,66 @@ grep -Fq "skipping workspace autostart for non-shell terminal command" \
   || { echo "FAIL: initial-command autostart suppression was not diagnosed"; exit 1; }
 stop_host
 echo "stage 11: OK (initial-command started without autostart input)"
+
+# --- 15. Stage 12: standalone terminals -----------------------------------
+echo
+echo "== stage 12: standalone terminals =="
+STANDALONE_DIR="$DEMO_DIR/standalone dir"
+STANDALONE_PROBE="$DEMO_DIR/standalone-probe.sh"
+mkdir -p "$STANDALONE_DIR"
+cat > "$STANDALONE_PROBE" <<'SH'
+#!/bin/sh
+out="$(dirname "$0")/standalone"
+pwd > "$out.pwd"
+env > "$out.env"
+sleep 1
+exit "${1:-0}"
+SH
+chmod 700 "$STANDALONE_PROBE"
+printf 'command = direct:%s\n' "$STANDALONE_PROBE" > "$XDG_CONFIG_HOME/ghostty/config.ghostty"
+SESSION_FILE="$XDG_DATA_HOME/limux/session.json"
+SESSION_SUM="$(sha256sum "$SESSION_FILE")"
+
+# Runs the CLI from inside STANDALONE_DIR, as if from a pane of another Limux,
+# and sets STANDALONE_RC.
+run_standalone() {
+  rm -f "$DEMO_DIR"/standalone.pwd "$DEMO_DIR"/standalone.env
+  STANDALONE_RC=0
+  (
+    cd "$STANDALONE_DIR"
+    LIMUX_WORKSPACE_ID=parent LIMUX_SURFACE_ID=1:parent LIMUX_PANE_ID=1 LIMUX_TAB_ID=parent \
+      LIMUX_SOCKET="$DEMO_DIR/parent.sock" LIMUX_SOCKET_PATH="$DEMO_DIR/parent.sock" \
+      LIMUX_ORIGINAL_LD_LIBRARY_PATH_SET=1 LIMUX_ORIGINAL_LD_LIBRARY_PATH=/smoke/original \
+      timeout 20 "$LIMUX_CLI" "$@"
+  ) >"$LOG_DIR/standalone.stdout" 2>"$LOG_DIR/standalone.stderr" || STANDALONE_RC=$?
+}
+
+run_standalone -e "$STANDALONE_PROBE" 7
+[ "$STANDALONE_RC" = 7 ] \
+  || { echo "FAIL: standalone command exit code was $STANDALONE_RC, not 7"; exit 1; }
+! grep -E '^LIMUX_(WORKSPACE_ID|SURFACE_ID|PANE_ID|TAB_ID|SOCKET|SOCKET_PATH)=.' "$DEMO_DIR/standalone.env" \
+  || { echo "FAIL: standalone command inherited its parent pane"; exit 1; }
+grep -Fxq 'LD_LIBRARY_PATH=/smoke/original' "$DEMO_DIR/standalone.env" \
+  || { echo "FAIL: standalone command did not get the original environment"; exit 1; }
+
+run_standalone --working-directory=.
+[ "$STANDALONE_RC" = 0 ] \
+  || { echo "FAIL: standalone shell exit code was $STANDALONE_RC"; exit 1; }
+[ "$(cat "$DEMO_DIR/standalone.pwd")" = "$STANDALONE_DIR" ] \
+  || { echo "FAIL: --working-directory=. opened $(cat "$DEMO_DIR/standalone.pwd")"; exit 1; }
+[ "$(sha256sum "$SESSION_FILE")" = "$SESSION_SUM" ] \
+  || { echo "FAIL: a standalone terminal changed the saved session"; exit 1; }
+[ ! -e "$DEMO_DIR/parent.sock" ] \
+  || { echo "FAIL: a standalone terminal bound a control socket"; exit 1; }
+
+setsid "$LIMUX_CLI" -e limux-smoke-no-such-program \
+  >"$LOG_DIR/standalone-held.stdout" 2>"$LOG_DIR/standalone-held.stderr" &
+HOST_PID=$!
+sleep 5
+kill -0 "$HOST_PID" 2>/dev/null \
+  || { echo "FAIL: a command that cannot start closed its window"; exit 1; }
+stop_host
+echo "stage 12: OK (environment, exit code, directory and failure notice)"
 
 kill -TERM -- "-$WESTON_PID"
 for _ in $(seq 1 50); do

@@ -32,7 +32,7 @@ use crate::terminal::{self, LinkOpenRequest, TerminalCallbacks};
 #[cfg(test)]
 mod activity_tests;
 mod drag_drop;
-mod exit_hold;
+pub(crate) mod exit_hold;
 #[cfg(test)]
 mod ssh_reconnect_tests;
 mod tab_header;
@@ -1841,6 +1841,7 @@ fn make_terminal_callbacks(
     let pane_id = internals.pane_id;
 
     TerminalCallbacks {
+        in_workspace: true,
         image_paste_destination: Box::new({
             let tab_id = tab_id.to_string();
             move || image_paste_destination_for_tab(&tab_id)

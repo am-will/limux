@@ -26,7 +26,9 @@ Run the quality gate before *and* after your changes:
 ## The two-binary gotcha
 
 - `target/debug/limux` — the **GTK app** (`limux-host-linux`). Only
-  understands GTK flags. Installed users get this as `limux-host` under
+  understands GTK flags and the terminal launch flags in
+  `rust/limux-protocol/src/launch_options.rs` (`-e`, `--hold`, …), which open
+  a standalone terminal (`window/standalone_terminal.rs`). Installed users get this as `limux-host` under
   `libexec`.
 - `target/debug/limux-cli` — the **CLI** (`limux-cli`), which implements
   `agent-team`, `notify`, `hooks setup`, `send`, `read-screen`, etc.

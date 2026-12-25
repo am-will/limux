@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+pub mod launch_options;
 pub mod methods;
 
 fn default_params() -> Value {

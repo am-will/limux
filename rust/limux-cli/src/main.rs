@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use limux_control::socket_path::{resolve_socket_path, SocketMode};
+use limux_protocol::launch_options::{is_launch_flag, parse_launch_args};
 use limux_protocol::{V2Request, V2Response};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -397,84 +398,12 @@ fn print_output(text: &str) -> Result<()> {
     }
 }
 
-fn is_host_launch_arg(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-e" | "--"
-            | "--hold"
-            | "--working-directory"
-            | "--dir"
-            | "--app-id"
-            | "--class"
-            | "--title"
-    ) || arg.starts_with("--working-directory=")
-        || arg.starts_with("--dir=")
-        || arg.starts_with("--app-id=")
-        || arg.starts_with("--class=")
-        || arg.starts_with("--title=")
-}
-
 fn validate_host_launch_args(args: &[String]) -> Result<()> {
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        match arg {
-            "-e" | "--" => {
-                if idx + 1 >= args.len() {
-                    bail!("{arg} requires a command");
-                }
-                return Ok(());
-            }
-            "--hold" => idx += 1,
-            "--working-directory" | "--dir" => {
-                let value = args
-                    .get(idx + 1)
-                    .ok_or_else(|| anyhow!("{arg} requires a path"))?;
-                if value.is_empty() {
-                    bail!("{arg} requires a non-empty path");
-                }
-                idx += 2;
-            }
-            "--app-id" | "--class" => {
-                let value = args
-                    .get(idx + 1)
-                    .ok_or_else(|| anyhow!("{arg} requires a value"))?;
-                if value.is_empty() {
-                    bail!("{arg} requires a non-empty value");
-                }
-                idx += 2;
-            }
-            "--title" => {
-                args.get(idx + 1)
-                    .ok_or_else(|| anyhow!("--title requires a value"))?;
-                idx += 2;
-            }
-            _ => {
-                if let Some(value) = arg
-                    .strip_prefix("--working-directory=")
-                    .or_else(|| arg.strip_prefix("--dir="))
-                {
-                    if value.is_empty() {
-                        bail!("--working-directory requires a non-empty path");
-                    }
-                    idx += 1;
-                } else if let Some(value) = arg
-                    .strip_prefix("--app-id=")
-                    .or_else(|| arg.strip_prefix("--class="))
-                {
-                    if value.is_empty() {
-                        bail!("--app-id requires a non-empty value");
-                    }
-                    idx += 1;
-                } else if arg.starts_with("--title=") {
-                    idx += 1;
-                } else {
-                    bail!(
-                        "unknown terminal launch option: {arg}; pass -e <command> [args...] to run a command"
-                    );
-                }
-            }
-        }
+    let parsed = parse_launch_args(args).map_err(|error| anyhow!(error))?;
+    if let Some(arg) = parsed.other.first() {
+        bail!(
+            "unknown terminal launch option: {arg}; pass -e <command> [args...] to run a command"
+        );
     }
     Ok(())
 }
@@ -490,7 +419,7 @@ fn should_launch_host(opts: &GlobalOptions) -> bool {
             || opts
                 .command_args
                 .first()
-                .is_some_and(|arg| is_host_launch_arg(arg)))
+                .is_some_and(|arg| is_launch_flag(arg)))
 }
 
 fn host_binary_candidates(exe: &Path) -> Vec<PathBuf> {
@@ -5433,7 +5362,7 @@ async fn main() -> Result<()> {
 
     let socket = resolve_socket_path(opts.socket.clone(), opts.socket_mode);
 
-    let mut client = Client::new(socket);
+    let mut client = Client::new(socket.clone());
     let output = execute_command(&mut client, &opts).await;
 
     match output {
@@ -5446,7 +5375,11 @@ async fn main() -> Result<()> {
             };
             print_output(&encoded)
         }
-        Ok(CommandOutput::LaunchHost(args)) => launch_host(&args, opts.socket.as_deref()),
+        Ok(CommandOutput::LaunchHost(args)) => {
+            // The new host must listen where this command looked for one.
+            let targeted = opts.socket.is_some() || opts.socket_mode == SocketMode::Debug;
+            launch_host(&args, targeted.then_some(socket.as_path()))
+        }
         Err(err) => {
             eprintln!("{err:#}");
             std::process::exit(1);
@@ -5545,6 +5478,7 @@ mod cli_arg_tests {
 
         for bad in [
             args(&["-e"]),
+            args(&["-e", ""]),
             args(&["--"]),
             args(&["--working-directory"]),
             args(&["--working-directory="]),
